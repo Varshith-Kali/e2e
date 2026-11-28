@@ -155,6 +155,18 @@ describe('windowReadable', () => {
     for (const start of starts) expect(start.budgetMs).toBeLessThanOrEqual(1_500 - start.offsetMs);
   });
 
+  it('reports the same failure when a 10 s operation ends during the last read', async () => {
+    // A 10 s operation caps the last read at the wait's own deadline: it starts 110 ms before it with 110 ms, less than the slowest finished read, so the operation's deadline cuts it off. The wait still ran its full 10 s, so the failure is the unreadable window the finished reads listed, not a timeout.
+    const { app, starts } = fakeApp([{ durationMs: 130, answer: unreadable() }]);
+    const outcome = await waitFor(app, 10_000);
+    expect(outcome).toMatchObject({
+      code: 'ENGINE_FAILURE',
+      message: 'SpikeForm launched, but its window cannot be read through accessibility: the last read listed 1 window, 1 unreadable. The window may be off screen',
+    });
+    // The operation's deadline, not the slowest read past the wait's deadline, bounded the last read.
+    expect(starts.at(-1)?.budgetMs).toBe(110);
+  });
+
   it('still says a background app opened no window when its reads list none', async () => {
     const { app } = fakeApp([{ durationMs: 130, answer: listedNone() }]);
     const outcome = await waitFor(app);
