@@ -173,23 +173,23 @@ describe('windowReadable', () => {
     expect(outcome).toMatchObject({ code: 'ENGINE_FAILURE', message: expect.stringMatching(/opened no window.*desktop\(\{ physicalInput: true \}\)/) });
   });
 
-  it('still says a read ran out of time when the last read hangs past the slowest finished read', async () => {
-    // Steady 130 ms reads give the last one a 240 ms budget; a hang there is slower than every finished read, not the wait ending.
+  it('reports the same failure when the last read hangs after starting with less than the slowest read left', async () => {
+    // Steady 130 ms reads give the last one a 240 ms budget, and it starts 110 ms before the deadline: less than the slowest finished read, so core's ReadWindow calls a timeout there the wait ending, not a slow app.
     const reads: ScriptedRead[] = [
       ...Array.from({ length: 43 }, () => ({ durationMs: 130, answer: unreadable() })),
       { durationMs: 60_000, answer: unreadable() },
     ];
-    const { app } = fakeApp(reads);
+    const { app, starts } = fakeApp(reads);
     const outcome = await waitFor(app);
     expect(outcome).toMatchObject({
       code: 'ENGINE_FAILURE',
-      message:
-        'SpikeForm launched, but its window cannot be read through accessibility (a read ran out of time): the last read that finished listed 1 window, 1 unreadable. The window may be off screen',
+      message: 'SpikeForm launched, but its window cannot be read through accessibility: the last read listed 1 window, 1 unreadable. The window may be off screen',
     });
+    expect(starts.at(-1)?.budgetMs).toBe(240);
   });
 
-  it('reports the same failure when every read answers with a retryable failure', async () => {
-    // Reads that throw inside the read itself finish too: their time sets the slowest read the last one is granted.
+  it('does not count a read that failed retryably toward the slowest finished read', async () => {
+    // A read that throws inside the read itself never finished, so as in core's waits its time does not set the slowest read: the last one gets only what is left of the wait, and a timeout there is a slow read.
     const stale = new EngineError('NODE_STALE', 'snapshot: the window was replaced while it was read', {
       retryable: true,
       cause: new DriverFailure({ code: 'STALE_REF', message: 'the window was replaced while it was read' }),
@@ -199,9 +199,43 @@ describe('windowReadable', () => {
     expect(outcome).toMatchObject({
       code: 'ENGINE_FAILURE',
       message:
-        'SpikeForm launched, but its window cannot be read through accessibility: the last read failed with STALE_REF (the window was replaced while it was read). The window may be off screen',
+        'SpikeForm launched, but its window cannot be read through accessibility (a read ran out of time): the last read that finished failed with STALE_REF (the window was replaced while it was read). The window may be off screen',
     });
-    expect(starts.at(-1)?.budgetMs).toBe(240);
+    expect(starts.at(-1)?.budgetMs).toBe(110);
+  });
+
+  it('reports the same failure when the last read hangs after starting with less than one poll tick left', async () => {
+    // Fast 20 ms reads with the 100 ms poll start the last one 40 ms before the deadline: more than the slowest finished read, less than one poll tick, so a timeout there is the wait ending.
+    const reads: ScriptedRead[] = [
+      ...Array.from({ length: 83 }, () => ({ durationMs: 20, answer: unreadable() })),
+      { durationMs: 60_000, answer: unreadable() },
+    ];
+    const { app, starts } = fakeApp(reads);
+    const outcome = await waitFor(app);
+    expect(outcome).toMatchObject({
+      code: 'ENGINE_FAILURE',
+      message: 'SpikeForm launched, but its window cannot be read through accessibility: the last read listed 1 window, 1 unreadable. The window may be off screen',
+    });
+    expect(starts.at(-1)?.budgetMs).toBe(60);
+  });
+
+  it('still says a read ran out of time when no read finished before the last one was cut off', async () => {
+    // Reads that fail retryably without answering leave no finished read to report: a timeout on the last one, starting 40 ms before the deadline, is not the wait ending on a read before it.
+    const stale = new EngineError('NODE_STALE', 'snapshot: the window was replaced while it was read', {
+      retryable: true,
+      cause: new Error('no window could be read'),
+    });
+    const reads: ScriptedRead[] = [
+      ...Array.from({ length: 83 }, () => ({ durationMs: 20, answer: stale })),
+      { durationMs: 60_000, answer: unreadable() },
+    ];
+    const { app, starts } = fakeApp(reads);
+    const outcome = await waitFor(app);
+    expect(outcome).toMatchObject({
+      code: 'ENGINE_FAILURE',
+      message: 'SpikeForm launched, but its window cannot be read through accessibility (a read ran out of time): no read of its windows finished. The window may be off screen',
+    });
+    expect(starts.at(-1)?.budgetMs).toBe(40);
   });
 
   it('keeps the failure a read answered with when the driver reports the read timed out', async () => {

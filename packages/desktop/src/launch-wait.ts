@@ -1,4 +1,4 @@
-import { EngineError, type OperationContext } from '@e2e-dev/core/engine';
+import { Deadline, EngineError, ReadWindow, type OperationContext } from '@e2e-dev/core/engine';
 import { DriverFailure } from './driver.ts';
 import { LAUNCH_POLL_MS, sleep } from './launch-ownership.ts';
 import { describeLastRead, handOffClause, type WindowsRead } from './launch-report.ts';
@@ -32,8 +32,9 @@ export interface LaunchedApp {
  * later, and an observation then would show the agent an empty screen. A
  * window that stays unreadable for `LAUNCH_READY_MS` fails the open: every
  * later step would only time out on an empty screen. The last read gets as
- * long as the slowest finished read, within the operation's budget, so a
- * read that runs out of time was slow, not one the wait ended mid-read.
+ * long as the slowest finished read, within the operation's budget, as in
+ * core's waits, so a read that runs out of time was slow, not one the wait
+ * ended mid-read.
  * Any other failure of a read is reported as it is. An app in the
  * background is never brought forward: one that opens no window there (a
  * document-based app opens its first one only when it comes forward)
@@ -44,11 +45,9 @@ export async function windowReadable(operation: OperationContext, launched: Laun
   const operationMs = operation.timeoutMs;
   const budgetBound = operationMs < LAUNCH_READY_MS;
   const startedAt = Date.now();
-  const deadline = startedAt + Math.min(operationMs, LAUNCH_READY_MS);
+  const deadline = new Deadline(Math.min(operationMs, LAUNCH_READY_MS), startedAt);
   // No read runs past the operation's own deadline: the extra time a last read gets comes from the operation's budget, never beyond it.
-  const cap = startedAt + operationMs;
-  // How long the slowest read that finished took: the time a read starting at the deadline still gets, as in core's `ReadWindow`.
-  let slowestMs = 0;
+  const reads = new ReadWindow(deadline, new Deadline(operationMs, startedAt));
   let sawWindow = false;
   // Whether a read finished and listed no window of the app: only that shows it opened none. A read that ran out of time saw nothing.
   let listedNone = false;
@@ -57,16 +56,13 @@ export async function windowReadable(operation: OperationContext, launched: Laun
   let cutOff = false;
   // What the newest read that finished came to, for the error of a window that never became readable.
   let last: WindowsRead | DriverFailure | undefined;
-  while (Date.now() < deadline) {
+  while (!deadline.expired()) {
     if (operation.signal.aborted) throw new EngineError('CANCELLED', `opening ${app} was cancelled`, { retryable: false });
     let screen: ProjectedScreen | undefined;
     let current: WindowsRead | undefined;
-    const readStartedAt = Date.now();
-    // Each read may run until the wait's deadline plus the slowest finished read, capped by the operation's deadline, so a slow last read still finishes.
-    const budgetMs = Math.max(1, Math.min(Math.max(0, cap - readStartedAt), deadline + slowestMs - readStartedAt));
     try {
-      current = await launched.read(budgetMs);
-      slowestMs = Math.max(slowestMs, Date.now() - readStartedAt);
+      // Each read may run until the wait's deadline plus the slowest finished read, capped by the operation's deadline, so a slow last read still finishes.
+      current = await reads.read((timeoutMs) => launched.read(timeoutMs));
       last = current;
       screen = launched.readable(current);
     } catch (cause) {
@@ -74,8 +70,8 @@ export async function windowReadable(operation: OperationContext, launched: Laun
       if (current === undefined && answered !== undefined) last = answered;
       // The last read ran out of budget: the window never became readable in time.
       if (cause instanceof EngineError && cause.code === 'OPERATION_TIMEOUT') {
-        // A read the operation's deadline left less than one poll tick, or the slowest finished read, and that gave no answer timed out because the wait did, not because the app stopped answering: the read before it stays the last one reported. A read granted a slowest read's time that still timed out was slower than every finished read.
-        const waitEnded = current === undefined && answered === undefined && last !== undefined && budgetMs < Math.max(LAUNCH_POLL_MS, slowestMs);
+        // A read that started with less than one poll tick, or the slowest finished read, of the wait left and that gave no answer timed out because the wait did, not because the app stopped answering: the read before it stays the last one reported. A read that started with more and still timed out was slower than every finished read.
+        const waitEnded = current === undefined && answered === undefined && last !== undefined && reads.cutOff(cause);
         timedOut = !waitEnded;
         // A read the deadline cut off answered nothing, so the newest read that finished stays the one reported.
         cutOff = current === undefined && answered === undefined && !waitEnded;
@@ -84,8 +80,6 @@ export async function windowReadable(operation: OperationContext, launched: Laun
       // A window not readable yet, or one replaced while it was read, is what this wait looks at below; so is an app that quit.
       const stale = cause instanceof EngineError && cause.code === 'NODE_STALE' && cause.retryable;
       if (!(cause instanceof EngineError && (stale || cause.cause === QUIT))) throw cause;
-      // A read that answered with a retryable failure finished too: its time counts toward the slowest read, as a resolved read's does.
-      slowestMs = Math.max(slowestMs, Date.now() - readStartedAt);
       if (stale) sawWindow = true;
     }
     // A window whose root the app did not answer for is there but not readable yet, which is what this wait is for.
@@ -96,7 +90,7 @@ export async function windowReadable(operation: OperationContext, launched: Laun
     if (await launched.exited()) {
       throw new EngineError('ENGINE_FAILURE', `${app} quit right after it launched, before it showed a window${handOffClause(': ', launched.runningBefore)}`, { retryable: false });
     }
-    await sleep(Math.min(LAUNCH_POLL_MS, Math.max(deadline - Date.now(), 0)), operation.signal);
+    await sleep(Math.min(LAUNCH_POLL_MS, deadline.remaining()), operation.signal);
   }
   // The open's own budget ran out first: that is a timeout, not a window that cannot be read.
   if (budgetBound) throw new EngineError('OPERATION_TIMEOUT', `${app} launched, but the open ran out of time before its window could be read`, { retryable: false });
