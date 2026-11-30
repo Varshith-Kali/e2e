@@ -15,7 +15,9 @@ describe('exportedNames and resolveEntryExports', () => {
     ]);
     const exported = resolveEntryExports((path) => files.get(path), 'src/engine/index.ts');
     assert.deepEqual([...(exported?.values ?? [])].toSorted(), ['EngineErr', 'stepTimeout']);
-    assert.deepEqual([...(exported?.types ?? [])].toSorted(), ['Kind', 'Local', 'NodeRef']);
+    // EngineErr re-exports a class, so it is a type as well as a value,
+    // the same as a class declared in the entry file itself.
+    assert.deepEqual([...(exported?.types ?? [])].toSorted(), ['EngineErr', 'Kind', 'Local', 'NodeRef']);
   });
 
   it('does not count a type-star re-export as a value export', () => {
@@ -142,8 +144,58 @@ describe('exportedNames and resolveEntryExports', () => {
       ],
     ]);
     const exported = resolveEntryExports((path) => files.get(path), 'src/types.ts');
-    assert.deepEqual([...(exported?.values ?? [])].toSorted(), ['StandardSchemaV1']);
+    // A namespace of interfaces and type aliases only emits no runtime
+    // binding, so it is a type, not a value: a value import of it at the
+    // floor must fail, a type import must pass.
+    assert.deepEqual([...(exported?.values ?? [])].toSorted(), []);
+    assert.deepEqual([...(exported?.types ?? [])].toSorted(), ['StandardSchemaV1']);
+  });
+
+  it('counts a namespace holding a runtime declaration as a value', () => {
+    const files = new Map([
+      [
+        'src/types.ts',
+        `export namespace WithFn { export function run(): void {} }\nexport namespace WithClass { export class Thing {} }\nexport namespace WithEnum { export enum Mode { A } }\n`,
+      ],
+    ]);
+    const exported = resolveEntryExports((path) => files.get(path), 'src/types.ts');
+    assert.deepEqual([...(exported?.values ?? [])].toSorted(), ['WithClass', 'WithEnum', 'WithFn']);
     assert.deepEqual([...(exported?.types ?? [])].toSorted(), []);
+  });
+
+  it('counts a namespace holding only a nested type-only namespace as a type', () => {
+    const files = new Map([
+      [
+        'src/types.ts',
+        `export namespace Outer { export namespace Inner { export interface Q { y: number } } }\n`,
+      ],
+    ]);
+    const exported = resolveEntryExports((path) => files.get(path), 'src/types.ts');
+    assert.deepEqual([...(exported?.values ?? [])].toSorted(), []);
+    assert.deepEqual([...(exported?.types ?? [])].toSorted(), ['Outer']);
+  });
+
+  it('counts a namespace holding a nested instantiated namespace as a value', () => {
+    const files = new Map([
+      [
+        'src/types.ts',
+        `export namespace Outer { export namespace Inner { export const v = 1; } }\n`,
+      ],
+    ]);
+    const exported = resolveEntryExports((path) => files.get(path), 'src/types.ts');
+    assert.deepEqual([...(exported?.values ?? [])].toSorted(), ['Outer']);
+    assert.deepEqual([...(exported?.types ?? [])].toSorted(), []);
+  });
+
+  it('classifies a qualified namespace by its body under its first name', () => {
+    const typeOnly = new Map([['src/types.ts', `export namespace A.B { export interface Q { y: number } }\n`]]);
+    const atTypeOnly = resolveEntryExports((path) => typeOnly.get(path), 'src/types.ts');
+    assert.deepEqual([...(atTypeOnly?.values ?? [])].toSorted(), []);
+    assert.deepEqual([...(atTypeOnly?.types ?? [])].toSorted(), ['A']);
+    const withValue = new Map([['src/types.ts', `export namespace A.B { export const c = 1; }\n`]]);
+    const atWithValue = resolveEntryExports((path) => withValue.get(path), 'src/types.ts');
+    assert.deepEqual([...(atWithValue?.values ?? [])].toSorted(), ['A']);
+    assert.deepEqual([...(atWithValue?.types ?? [])].toSorted(), []);
   });
 
   it('ignores comments inside export lists', () => {
@@ -300,6 +352,151 @@ describe('exportedNames and resolveEntryExports', () => {
     ]);
     const resolveBare = (specifier: string): string | undefined => (specifier === './gone.ts' ? 'packages/other/src/x.ts' : undefined);
     assert.equal(resolveEntryExports((path) => files.get(path), 'src/engine/index.ts', resolveBare), undefined);
+  });
+
+  it('classifies a named re-export by its target declaration', () => {
+    const files = new Map([
+      [
+        'src/engine/index.ts',
+        `export { Feature } from './feature.ts';\nexport { run } from './run.ts';\nexport { Thing } from './thing.ts';\n`,
+      ],
+      ['src/engine/feature.ts', `export interface Feature { x: string }\n`],
+      ['src/engine/run.ts', `export function run(): void {}\n`],
+      ['src/engine/thing.ts', `export class Thing {}\n`],
+    ]);
+    const exported = resolveEntryExports((path) => files.get(path), 'src/engine/index.ts');
+    // Without `type` in the syntax, only the target declaration shows
+    // the kind: the interface is a type, the function a value, the
+    // class both.
+    assert.deepEqual([...(exported?.values ?? [])].toSorted(), ['Thing', 'run']);
+    assert.deepEqual([...(exported?.types ?? [])].toSorted(), ['Feature', 'Thing']);
+    assert.deepEqual([...(exported?.unverifiable ?? [])].toSorted(), []);
+  });
+
+  it('follows a named re-export through further re-exports and aliases', () => {
+    const files = new Map([
+      ['src/engine/index.ts', `export { Feature as Renamed } from './mid.ts';\n`],
+      ['src/engine/mid.ts', `export { Feature } from './feature.ts';\n`],
+      ['src/engine/feature.ts', `export interface Feature { x: string }\n`],
+    ]);
+    const exported = resolveEntryExports((path) => files.get(path), 'src/engine/index.ts');
+    assert.deepEqual([...(exported?.values ?? [])].toSorted(), []);
+    assert.deepEqual([...(exported?.types ?? [])].toSorted(), ['Renamed']);
+  });
+
+  it('classifies a named re-export reached through an export star', () => {
+    const files = new Map([
+      ['src/engine/index.ts', `export * from './mid.ts';\n`],
+      ['src/engine/mid.ts', `export { Feature } from './feature.ts';\n`],
+      ['src/engine/feature.ts', `export interface Feature { x: string }\n`],
+    ]);
+    const exported = resolveEntryExports((path) => files.get(path), 'src/engine/index.ts');
+    assert.deepEqual([...(exported?.values ?? [])].toSorted(), []);
+    assert.deepEqual([...(exported?.types ?? [])].toSorted(), ['Feature']);
+  });
+
+  it('counts a named re-export reached through a type star as a type only', () => {
+    const files = new Map([
+      ['src/engine/index.ts', `export type * from './mid.ts';\n`],
+      ['src/engine/mid.ts', `export { run } from './run.ts';\n`],
+      ['src/engine/run.ts', `export function run(): void {}\n`],
+    ]);
+    const exported = resolveEntryExports((path) => files.get(path), 'src/engine/index.ts');
+    assert.deepEqual([...(exported?.values ?? [])].toSorted(), []);
+    assert.deepEqual([...(exported?.types ?? [])].toSorted(), ['run']);
+  });
+
+  it('keeps a named re-export unverifiable when its target cannot be read', () => {
+    const files = new Map([
+      ['src/engine/index.ts', `export { Gone } from './gone.ts';\nexport function kept(): void {}\n`],
+    ]);
+    const exported = resolveEntryExports((path) => files.get(path), 'src/engine/index.ts');
+    assert.notEqual(exported, undefined);
+    assert.deepEqual([...(exported?.values ?? [])].toSorted(), ['kept']);
+    assert.deepEqual([...(exported?.types ?? [])].toSorted(), []);
+    assert.deepEqual([...(exported?.unverifiable ?? [])].toSorted(), ['Gone']);
+  });
+
+  it('keeps a bare named re-export unverifiable without a resolver and resolves it with one', () => {
+    const files = new Map([
+      [
+        'packages/e2e/src/agent/public.ts',
+        `export { DefinedTool, defineTool } from '@e2e-dev/core/lib/agent/tool';\n`,
+      ],
+      [
+        'packages/core/package.json',
+        JSON.stringify({ exports: { './lib/*': { types: './dist/*.d.ts', default: './dist/*.js' } } }),
+      ],
+      ['packages/core/src/agent/tool.ts', `export function defineTool(): void {}\nexport interface DefinedTool {}\n`],
+    ]);
+    const read = (path: string): string | undefined => files.get(path);
+    const withoutResolver = resolveEntryExports(read, 'packages/e2e/src/agent/public.ts');
+    assert.deepEqual([...(withoutResolver?.values ?? [])].toSorted(), []);
+    assert.deepEqual([...(withoutResolver?.types ?? [])].toSorted(), []);
+    assert.deepEqual([...(withoutResolver?.unverifiable ?? [])].toSorted(), ['DefinedTool', 'defineTool']);
+    const dirs = new Map([
+      ['e2e', 'packages/e2e'],
+      ['@e2e-dev/core', 'packages/core'],
+    ]);
+    const withResolver = resolveEntryExports(read, 'packages/e2e/src/agent/public.ts', (specifier) =>
+      resolveWorkspaceSpecifier(read, dirs, specifier),
+    );
+    assert.deepEqual([...(withResolver?.values ?? [])].toSorted(), ['defineTool']);
+    assert.deepEqual([...(withResolver?.types ?? [])].toSorted(), ['DefinedTool']);
+    assert.deepEqual([...(withResolver?.unverifiable ?? [])].toSorted(), []);
+  });
+
+  it('keeps an explicit export type as a type without reading its target', () => {
+    const files = new Map([['src/engine/index.ts', `export type { Ghost } from './gone.ts';\n`]]);
+    const exported = resolveEntryExports((path) => files.get(path), 'src/engine/index.ts');
+    assert.deepEqual([...(exported?.values ?? [])].toSorted(), []);
+    assert.deepEqual([...(exported?.types ?? [])].toSorted(), ['Ghost']);
+    assert.deepEqual([...(exported?.unverifiable ?? [])].toSorted(), []);
+  });
+
+  it('classifies an import re-exported locally by its target declaration', () => {
+    const files = new Map([
+      ['src/engine/index.ts', `import { Feature } from './feature.ts';\nexport { Feature };\n`],
+      ['src/engine/feature.ts', `export interface Feature { x: string }\n`],
+    ]);
+    const exported = resolveEntryExports((path) => files.get(path), 'src/engine/index.ts');
+    assert.deepEqual([...(exported?.values ?? [])].toSorted(), []);
+    assert.deepEqual([...(exported?.types ?? [])].toSorted(), ['Feature']);
+  });
+
+  it('resolves default re-exports by their targets', () => {
+    const files = new Map([
+      [
+        'src/engine/index.ts',
+        `export { default as makeEngine } from './make.ts';\nexport { stepTimeout as default } from './timing.ts';\n`,
+      ],
+      ['src/engine/make.ts', `export default function makeEngine(): void {}\n`],
+      ['src/engine/timing.ts', `export function stepTimeout(): void {}\n`],
+    ]);
+    const exported = resolveEntryExports((path) => files.get(path), 'src/engine/index.ts');
+    assert.deepEqual([...(exported?.values ?? [])].toSorted(), ['default', 'makeEngine']);
+    assert.deepEqual([...(exported?.types ?? [])].toSorted(), []);
+  });
+
+  it('terminates on a named re-export cycle with the name unverifiable', () => {
+    const files = new Map([
+      ['src/engine/a.ts', `export { X } from './b.ts';\nexport function aFn(): void {}\n`],
+      ['src/engine/b.ts', `export { X } from './a.ts';\n`],
+    ]);
+    const exported = resolveEntryExports((path) => files.get(path), 'src/engine/a.ts');
+    assert.deepEqual([...(exported?.values ?? [])].toSorted(), ['aFn']);
+    assert.deepEqual([...(exported?.unverifiable ?? [])].toSorted(), ['X']);
+  });
+
+  it('does not export a name its named re-export target does not export', () => {
+    const files = new Map([
+      ['src/engine/index.ts', `export { Nope } from './feature.ts';\n`],
+      ['src/engine/feature.ts', `export interface Feature { x: string }\n`],
+    ]);
+    const exported = resolveEntryExports((path) => files.get(path), 'src/engine/index.ts');
+    assert.deepEqual([...(exported?.values ?? [])].toSorted(), []);
+    assert.deepEqual([...(exported?.types ?? [])].toSorted(), []);
+    assert.deepEqual([...(exported?.unverifiable ?? [])].toSorted(), []);
   });
 });
 
@@ -696,7 +893,11 @@ describe('engineImportProblems', () => {
     floor,
     imports,
   });
-  const exported = (values: readonly string[], types: readonly string[] = []) => ({ values: new Set(values), types: new Set(types) });
+  const exported = (values: readonly string[], types: readonly string[] = [], unverifiable: readonly string[] = []) => ({
+    values: new Set(values),
+    types: new Set(types),
+    unverifiable: new Set(unverifiable),
+  });
   const named = (entries: readonly (readonly [string, ImportKind])[]): EngineImportMap =>
     new Map([['engine', new Map(entries)]]);
 
@@ -897,5 +1098,29 @@ describe('engineImportProblems', () => {
       () => exported(['stepTimeout']),
     );
     assert.equal(verified, 0);
+  });
+
+  it('reports an import of an unverifiable re-export as unverifiable, not a problem', () => {
+    const { problems, unverifiable, verified } = engineImportProblems(
+      [check('0.23.0', named([['Feature', 'value'], ['stepTimeout', 'value']]))],
+      () => exported(['stepTimeout'], [], ['Feature']),
+    );
+    assert.deepEqual(problems, []);
+    assert.equal(unverifiable.length, 1);
+    assert.match(unverifiable[0]!, /imports `Feature` from e2e\/engine, but e2e@0\.23\.0 re-exports it from a module that cannot be read/);
+    assert.equal(verified, 0);
+  });
+
+  it('fails a value import of a name the floor only re-exports as a type', () => {
+    const files = new Map([
+      ['src/engine/index.ts', `export { Feature } from './feature.ts';\n`],
+      ['src/engine/feature.ts', `export interface Feature { x: string }\n`],
+    ]);
+    const atFloor = resolveEntryExports((path) => files.get(path), 'src/engine/index.ts');
+    const { problems } = engineImportProblems([check('0.23.0', named([['Feature', 'value']]))], () => atFloor);
+    assert.equal(problems.length, 1);
+    assert.match(problems[0]!, /imports `Feature` from e2e\/engine, but e2e@0\.23\.0 does not export it/);
+    const { problems: typeProblems } = engineImportProblems([check('0.23.0', named([['Feature', 'type']]))], () => atFloor);
+    assert.deepEqual(typeProblems, []);
   });
 });

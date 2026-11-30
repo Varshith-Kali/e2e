@@ -134,7 +134,7 @@ describe('engineImports', () => {
 
   it('reads inline import types as type imports', () => {
     const imports = engineImports(
-      `export type A = import('e2e/engine').EngineDoctorCheck;\nexport type B = typeof import('e2e').test;\nexport type C = import('e2e/engine').A.B;\n`,
+      `export type A = import('e2e/engine').EngineDoctorCheck;\nexport type C = import('e2e/engine').A.B;\n`,
     );
     assert.deepEqual(
       imports.get('engine'),
@@ -143,7 +143,35 @@ describe('engineImports', () => {
         ['A', 'type'],
       ]),
     );
-    assert.deepEqual(imports.get(''), new Map<string, ImportKind>([['test', 'type']]));
+  });
+
+  it('reads a typeof import type as a value import', () => {
+    // `typeof import('e2e').test` reads the value `test`, so the floor
+    // must export it as a value: an interface-only export of that name
+    // does not satisfy the query.
+    const imports = engineImports(
+      `export type B = typeof import('e2e').test;\nexport type E = typeof import('e2e/engine').Feature;\nexport type F = typeof import('e2e/engine').A.B;\n`,
+    );
+    assert.deepEqual(imports.get(''), new Map<string, ImportKind>([['test', 'value']]));
+    assert.deepEqual(
+      imports.get('engine'),
+      new Map<string, ImportKind>([
+        ['Feature', 'value'],
+        ['A', 'value'],
+      ]),
+    );
+  });
+
+  it('records a typeof import type with no qualifier as the subpath with no names', () => {
+    const imports = engineImports(`export type F = typeof import('e2e/engine');\n`);
+    assert.deepEqual(imports.get('engine'), new Map<string, ImportKind>());
+  });
+
+  it('records a typeof import of a name over a bare import type of the same name', () => {
+    const imports = engineImports(
+      `export type A = import('e2e/engine').Feature;\nexport type B = typeof import('e2e/engine').Feature;\n`,
+    );
+    assert.equal(imports.get('engine')?.get('Feature'), 'value');
   });
 
   it('records an inline import type with no qualifier as the subpath with no names', () => {

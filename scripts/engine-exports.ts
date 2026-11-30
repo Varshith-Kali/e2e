@@ -10,7 +10,8 @@
  * Imports and exports come from oxc-parser's module info, not pattern
  * matching, so comments and JSDoc examples never count. Declaration
  * kinds come from the parsed declaration: interfaces and type aliases
- * are types only, classes and enums are both, the rest are values.
+ * are types only, classes and enums are both, a namespace is a value
+ * only when its body holds a runtime declaration, the rest are values.
  *
  * The export set at a version comes from the `<sibling>@<version>` tag (the
  * entry file off the sibling's `package.json` `exports`, `export *`
@@ -175,7 +176,16 @@ export function engineImports(source: string, sibling = 'e2e'): EngineImportMap 
   // a declarator is visited before its `import(...)` child, so the child
   // is skipped once the declarator has recorded it.
   const handled = new Set<object>();
+  // Import types that are the operand of a `typeof` query read a value.
+  // The walk visits a node before its children, so a `TSTypeQuery` is
+  // seen before the import type it wraps.
+  const typeQueried = new Set<object>();
   walkAst(parsed.program, (node) => {
+    if (node.type === 'TSTypeQuery' && isRecord(node.exprName)) {
+      walkAst(node.exprName, (inner) => {
+        if (inner.type === 'TSImportType') typeQueried.add(inner);
+      });
+    }
     if (node.type === 'VariableDeclarator') {
       const sourceSpecifier = importCallSource(node.init);
       if (sourceSpecifier === undefined) return;
@@ -192,8 +202,11 @@ export function engineImports(source: string, sibling = 'e2e'): EngineImportMap 
     }
     // An inline import type (`import('e2e/engine').Name`, `typeof
     // import('e2e').test`) is a type import of the qualifier's first
-    // name, with no name when there is no qualifier; the subpath is
-    // recorded either way, since the module must exist at the floor.
+    // name, unless it is the operand of a `typeof` query, which reads a
+    // value: `typeof import('e2e/engine').Feature` needs `Feature` to be
+    // a value export at the floor, not an interface. It has no name when
+    // there is no qualifier; the subpath is recorded either way, since
+    // the module must exist at the floor.
     if (node.type === 'TSImportType') {
       const sourceNode = node.source;
       if (!isRecord(sourceNode) || sourceNode.type !== 'Literal' || typeof sourceNode.value !== 'string') return;
@@ -201,7 +214,7 @@ export function engineImports(source: string, sibling = 'e2e'): EngineImportMap 
       if (subpath === undefined) return;
       add(subpath, []);
       const first = firstQualifierName(node.qualifier);
-      if (first !== undefined) add(subpath, [[first, 'type']]);
+      if (first !== undefined) add(subpath, [[first, typeQueried.has(node) ? 'value' : 'type']]);
       return;
     }
     if (node.type !== 'ImportExpression' || handled.has(node)) return;
@@ -221,7 +234,41 @@ export function addEngineImports(target: Map<string, Map<string, ImportKind>>, s
   }
 }
 
-/** The kind of each name a top-level `export` declaration introduces. Two declarations of one name (interface plus namespace) merge to both. */
+/** The first name of a module declaration id (`A` of `namespace A.B`), undefined when it names none. */
+function moduleDeclarationName(id: unknown): string | undefined {
+  if (!isRecord(id)) return undefined;
+  if (id.type === 'Identifier' && typeof id.name === 'string') return id.name;
+  if (id.type === 'TSQualifiedName') return moduleDeclarationName(id.left);
+  return undefined;
+}
+
+/** Whether a namespace body holds a runtime declaration, so the namespace emits a value binding: a variable, function, class, or enum declaration, a statement, or a nested namespace that itself holds one. A namespace of interfaces and type aliases only (the `StandardSchemaV1` shape) is a type. */
+function namespaceHasRuntime(declaration: AstNode): boolean {
+  const body = declaration.body;
+  if (!isRecord(body)) return false;
+  if (body.type === 'TSModuleDeclaration') return namespaceHasRuntime(body);
+  if (body.type !== 'TSModuleBlock' || !Array.isArray(body.body)) return false;
+  return body.body.some((statement) => {
+    if (!isRecord(statement)) return false;
+    const inner = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement;
+    if (!isRecord(inner)) return false;
+    switch (inner.type) {
+      case 'VariableDeclaration':
+      case 'FunctionDeclaration':
+      case 'TSDeclareFunction':
+      case 'ClassDeclaration':
+      case 'TSEnumDeclaration':
+      case 'ExpressionStatement':
+        return true;
+      case 'TSModuleDeclaration':
+        return namespaceHasRuntime(inner);
+      default:
+        return false;
+    }
+  });
+}
+
+/** The kind of each name a top-level `export` declaration introduces. Two declarations of one name (interface plus namespace) merge to both. A namespace is a value only when its body holds a runtime declaration; a type-only namespace is a type. */
 function declarationKinds(program: ReturnType<typeof parseSync>['program']): Map<string, 'type' | 'value' | 'both'> {
   const kinds = new Map<string, 'type' | 'value' | 'both'>();
   const set = (name: string, kind: 'type' | 'value' | 'both'): void => {
@@ -256,13 +303,15 @@ function declarationKinds(program: ReturnType<typeof parseSync>['program']): Map
     const declaration = node.declaration;
     if (!isRecord(declaration)) continue;
     const id = declaration.id;
-    const name = isRecord(id) && typeof id.name === 'string' ? id.name : undefined;
+    const name = moduleDeclarationName(id);
     if (declaration.type === 'TSInterfaceDeclaration' || declaration.type === 'TSTypeAliasDeclaration') {
       if (name !== undefined) set(name, 'type');
     } else if (declaration.type === 'ClassDeclaration' || declaration.type === 'TSEnumDeclaration') {
       if (name !== undefined) set(name, 'both');
-    } else if (declaration.type === 'FunctionDeclaration' || declaration.type === 'TSDeclareFunction' || declaration.type === 'TSModuleDeclaration') {
+    } else if (declaration.type === 'FunctionDeclaration' || declaration.type === 'TSDeclareFunction') {
       if (name !== undefined) set(name, 'value');
+    } else if (declaration.type === 'TSModuleDeclaration') {
+      if (name !== undefined) set(name, namespaceHasRuntime(declaration) ? 'value' : 'type');
     } else if (declaration.type === 'VariableDeclaration' && Array.isArray(declaration.declarations)) {
       for (const declarator of declaration.declarations) {
         if (isRecord(declarator)) collectBindings(declarator.id);
@@ -272,31 +321,49 @@ function declarationKinds(program: ReturnType<typeof parseSync>['program']): Map
   return kinds;
 }
 
-/** The names one file exports, split by kind, and the modules its `export *` pulls in (relative ones, and bare ones when a resolver follows them). A `type` export or declaration lands in `types`; a class or enum lands in both, since its name is usable as a type; anything else value-like lands in `values`. `export type *` targets are kept apart from value `export *` targets: the former re-export types only. */
+/** A named re-export without `type` (`export { A as B } from '...'`), held for `resolveEntryExports` to classify by the target binding: the `isType` flag only reflects explicit `export type` syntax, so it cannot show whether the target declaration is an interface or a value. `importName` is the name in the target module (`default` for its default export), `exportName` the name this file exports. An import followed by a local export of the same name arrives here too: the parser reports it as a re-export from the imported module. */
+interface NamedReExport {
+  readonly specifier: string;
+  readonly importName: string | null;
+  readonly exportName: string;
+}
+
+/** The names one file exports, split by kind, the modules its `export *` pulls in (relative ones, and bare ones when a resolver follows them), and its named re-exports, which only the target binding can classify. A `type` export or declaration lands in `types`; a class or enum lands in both, since its name is usable as a type; anything else value-like lands in `values`. `export type *` targets are kept apart from value `export *` targets: the former re-export types only. */
 function exportedNames(source: string): {
   values: ReadonlySet<string>;
   types: ReadonlySet<string>;
   starModules: readonly string[];
   typeStarModules: readonly string[];
+  namedReExports: readonly NamedReExport[];
 } {
   const parsed = parseModule(source);
   const values = new Set<string>();
   const types = new Set<string>();
   const starModules: string[] = [];
   const typeStarModules: string[] = [];
+  const namedReExports: NamedReExport[] = [];
   const declared = declarationKinds(parsed.program);
   for (const statement of parsed.module.staticExports) {
     for (const entry of statement.entries) {
       const moduleRequest = entry.moduleRequest?.value;
       if (moduleRequest !== undefined) {
-        // `export * as ns` exports only the namespace name, not the
-        // module's names, so it is recorded as one export and its star
-        // chain is not followed.
         if (entry.importName.kind === 'AllButDefault') {
           (entry.isType ? typeStarModules : starModules).push(moduleRequest);
-        } else if (entry.importName.kind === 'All' || entry.importName.kind === 'Name') {
+        } else if (entry.importName.kind === 'All') {
+          // `export * as ns` exports only the namespace name, not the
+          // module's names, so it is recorded as one export and its star
+          // chain is not followed.
           const name = entry.exportName.name;
           if (name !== null) (entry.isType ? types : values).add(name);
+        } else if (entry.importName.kind === 'Name') {
+          const name = entry.exportName.name;
+          if (name !== null) {
+            // An explicit `export type` is a type whatever the target
+            // holds; anything else is classified by the target binding
+            // in `resolveEntryExports`, never assumed to be a value.
+            if (entry.isType) types.add(name);
+            else namedReExports.push({ specifier: moduleRequest, importName: entry.importName.name, exportName: name });
+          }
         }
         continue;
       }
@@ -318,13 +385,14 @@ function exportedNames(source: string): {
       else values.add(name);
     }
   }
-  return { values, types, starModules, typeStarModules };
+  return { values, types, starModules, typeStarModules, namedReExports };
 }
 
-/** The names an entry exports, split by kind. */
+/** The names an entry exports, split by kind. `unverifiable` holds names re-exported from a module that cannot be read at the version being verified: the entry claims them, but their kind is unknown, so an import of one is neither passed as a value nor failed as missing. */
 export interface ExportSets {
   readonly values: ReadonlySet<string>;
   readonly types: ReadonlySet<string>;
+  readonly unverifiable: ReadonlySet<string>;
 }
 
 /** The export state of a subpath at a version: its export sets when the tag exports the subpath, `'missing'` when the tag record exists but the sibling does not export that subpath there. */
@@ -351,27 +419,47 @@ export type BareSpecifierResolver = (specifier: string) => string | undefined;
 
 /**
  * The export set of the entry file, split by kind, following `export *`
- * chains. A file reached through `export type *` contributes its types,
- * and its values as types: a function or const there has no value to
- * re-export, but its name is usable as a type through `typeof`. A file
- * reached through `export *` contributes no `default`: ESM `export *`
- * never re-exports `default`, so only the entry file's own default
- * counts. `readFile` reads a repo path (undefined when it has none); the caller
+ * chains and resolving named re-exports to their target bindings. A file
+ * reached through `export type *` contributes its types, and its values
+ * as types: a function or const there has no value to re-export, but its
+ * name is usable as a type through `typeof`. A file reached through
+ * `export *` contributes no `default`: ESM `export *` never re-exports
+ * `default`, so only the entry file's own default counts. A named
+ * re-export (`export { Feature } from './feature.ts'`) is classified by
+ * the target binding, following further re-exports: an interface-only
+ * target lands in `types`, never `values`. A named re-export whose
+ * target cannot be resolved or read lands in `unverifiable`, not
+ * `values`. `readFile` reads a repo path (undefined when it has none); the caller
  * binds it to a version, for example `git show <tag>:<path>`.
- * A bare `export *` specifier is followed through `resolveBare` when one
- * is given: a re-export from another workspace package (for example
- * `e2e/agent` re-exporting `@e2e-dev/core/lib/agent/public`) contributes
- * that package's names. Without one, bare chains are not followed, so a
- * name that only arrives that way reads as missing.
+ * A bare specifier is followed through `resolveBare` when one is given:
+ * a re-export from another workspace package (for example `e2e/agent`
+ * re-exporting `@e2e-dev/core/lib/agent/public`) contributes that
+ * package's names. Without one, bare star chains are not followed, so a
+ * name that only arrives that way reads as missing, and a bare named
+ * re-export reads as unverifiable.
  */
 export function resolveEntryExports(
   readFile: (path: string) => string | undefined,
   entryPath: string,
   resolveBare?: BareSpecifierResolver,
 ): ExportSets | undefined {
+  return resolveEntry(readFile, entryPath, resolveBare, new Set());
+}
+
+/** `resolveEntryExports` with the entry files already being resolved on this chain: a named re-export back into one of them is a cycle, so its name is unverifiable instead of recursing forever. Star cycles need no such guard: the queue's seen set already visits each file once per kind. */
+function resolveEntry(
+  readFile: (path: string) => string | undefined,
+  entryPath: string,
+  resolveBare: BareSpecifierResolver | undefined,
+  resolving: ReadonlySet<string>,
+): ExportSets | undefined {
   const values = new Set<string>();
   const types = new Set<string>();
+  const unverifiable = new Set<string>();
   const seen = new Set<string>();
+  const stack = new Set(resolving);
+  stack.add(entryPath);
+  const pendingNamed: { fromFile: string; typeOnly: boolean; viaStar: boolean; reExport: NamedReExport }[] = [];
   // [file, typeOnly, viaStar]: `viaStar` is true when the file is
   // reached through an `export *`, which never passes `default` through.
   const queue: [string, boolean, boolean][] = [[entryPath, false, false]];
@@ -399,6 +487,7 @@ export function resolveEntryExports(
       if (typeOnly) types.add(name);
       else values.add(name);
     }
+    for (const reExport of exported.namedReExports) pendingNamed.push({ fromFile: file, typeOnly, viaStar, reExport });
     const enqueue = (specifier: string, asType: boolean): void => {
       const target = specifier.startsWith('.') ? resolveModule(file, specifier) : resolveBare?.(specifier);
       if (target !== undefined) queue.push([target, asType, true]);
@@ -406,7 +495,40 @@ export function resolveEntryExports(
     for (const specifier of exported.starModules) enqueue(specifier, typeOnly);
     for (const specifier of exported.typeStarModules) enqueue(specifier, true);
   }
-  return { values, types };
+  // Named re-exports are classified by their target bindings, resolved
+  // as entries of their own (a named re-export may name the target's
+  // `default`, which a star never passes through). A target that cannot
+  // be resolved or read, a cycle back into this chain, and a target
+  // binding that is itself unverifiable all leave the name unverifiable:
+  // recording it as a value would pass a value import the floor may not
+  // provide at runtime, which is the failure this check exists to catch.
+  const targetCache = new Map<string, ExportSets | undefined>();
+  for (const { fromFile, typeOnly, viaStar, reExport } of pendingNamed) {
+    const { specifier, importName, exportName } = reExport;
+    if (viaStar && exportName === 'default') continue;
+    const target = specifier.startsWith('.') ? resolveModule(fromFile, specifier) : resolveBare?.(specifier);
+    if (target === undefined || importName === null || stack.has(target)) {
+      unverifiable.add(exportName);
+      continue;
+    }
+    if (!targetCache.has(target)) targetCache.set(target, resolveEntry(readFile, target, resolveBare, stack));
+    const targetSets = targetCache.get(target);
+    if (targetSets === undefined || targetSets.unverifiable.has(importName)) {
+      unverifiable.add(exportName);
+      continue;
+    }
+    if (targetSets.values.has(importName)) (typeOnly ? types : values).add(exportName);
+    if (targetSets.types.has(importName)) types.add(exportName);
+    // In neither set, the target does not export the name at this
+    // version, so this entry does not export it either.
+  }
+  // A name verified as a value through any path is verified: a value
+  // export satisfies type imports too, so an unverifiable path to the
+  // same name adds nothing.
+  for (const name of unverifiable) {
+    if (values.has(name)) unverifiable.delete(name);
+  }
+  return { values, types, unverifiable };
 }
 
 /**
@@ -576,7 +698,7 @@ export function fixtureExportsAt(fixture: unknown, sibling: string, version: str
   const entry = exports[subpath];
   if (entry === undefined) return 'missing';
   if (!isRecord(entry) || !isStringArray(entry.values) || !isStringArray(entry.types)) return undefined;
-  return { values: new Set(entry.values), types: new Set(entry.types) };
+  return { values: new Set(entry.values), types: new Set(entry.types), unverifiable: new Set() };
 }
 
 export interface EngineImportCheck {
@@ -631,8 +753,25 @@ export function engineImportProblems(
       // against the tag record, including a side-effect import, whose
       // only question is whether the subpath exists.
       if (named.length > 0 || !names.has('*')) checked = true;
-      const missing = named
-        .filter(([name, kind]) => (kind === 'value' ? !exported.values.has(name) : !exported.values.has(name) && !exported.types.has(name)))
+      const unsatisfied = named.filter(([name, kind]) =>
+        kind === 'value' ? !exported.values.has(name) : !exported.values.has(name) && !exported.types.has(name),
+      );
+      // A name the floor re-exports from a module that cannot be read at
+      // that version is unverifiable, not missing: its kind is unknown,
+      // so the import is neither passed nor failed, and the check does
+      // not count as verified.
+      const unverifiableNames = unsatisfied
+        .filter(([name]) => exported.unverifiable.has(name))
+        .map(([name]) => name)
+        .toSorted();
+      if (unverifiableNames.length > 0) {
+        unverifiable.push(
+          `${check.packagePath}: imports ${unverifiableNames.map((name) => `\`${name}\``).join(', ')} from ${label}, but ${check.sibling}@${check.floor} re-exports ${unverifiableNames.length === 1 ? 'it' : 'them'} from a module that cannot be read at that version, so ${unverifiableNames.length === 1 ? 'it' : 'they'} cannot be verified against the floor`,
+        );
+        allResolved = false;
+      }
+      const missing = unsatisfied
+        .filter(([name]) => !exported.unverifiable.has(name))
         .map(([name]) => name)
         .toSorted();
       if (missing.length > 0) {

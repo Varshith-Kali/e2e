@@ -5,7 +5,11 @@ import { fileURLToPath } from 'node:url';
 import { engineImportProblems, fixtureExportsAt, resolveEntryExports, type EngineImportCheck, type EngineImportMap, type ImportKind } from './engine-exports.ts';
 
 describe('floor export checks with in-memory fixtures', () => {
-  const exported = (values: readonly string[], types: readonly string[] = []) => ({ values: new Set(values), types: new Set(types) });
+  const exported = (values: readonly string[], types: readonly string[] = [], unverifiable: readonly string[] = []) => ({
+    values: new Set(values),
+    types: new Set(types),
+    unverifiable: new Set(unverifiable),
+  });
 
   it('verifies every import against fixture export sets for two floors', () => {
     const checks: EngineImportCheck[] = [
