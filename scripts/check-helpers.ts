@@ -93,7 +93,7 @@ export function collectEngineImports(packagePath: string, sibling = 'e2e'): Engi
   return imports;
 }
 
-/** The export fixture for `sibling` at `version`, parsed off `scripts/fixtures/<sibling>@<version>.json` in the working tree; undefined when there is no such file, or it does not parse. The caller validates its shape. */
+/** The export fixture for `sibling` at `version`, parsed off `scripts/fixtures/<sibling>@<version>.json` in the working tree; undefined when there is no such file, or it does not parse. The caller validates its shape. A fixture records the export sets of a published version that has no release tag: it is built by running `resolveEntryExports` over the npm tarball's `dist`, reading `.ts` specifiers as `.d.ts`, and its `source` and `integrity` fields name the tarball it came from. */
 export function loadExportFixture(sibling: string, version: string): unknown {
   try {
     return JSON.parse(readFileSync(join(REPO_ROOT, 'scripts', 'fixtures', `${sibling}@${version}.json`), 'utf8')) as unknown;
