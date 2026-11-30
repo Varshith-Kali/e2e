@@ -68,7 +68,13 @@ if (listTags('@e2e-dev/core@*').length === 0) {
 // Rule (c): every named import from a sibling (`e2e/*`,
 // `@e2e-dev/core/*`) must be exported by that sibling at the package's peer
 // floor, read off the `<sibling>@<floor>` tag.
-const siblingDirs = new Map(packages.map(({ manifest, path }) => [manifest.name, relative(REPO_ROOT, dirname(path))]));
+// Git tree paths use forward slashes, but `relative()` returns
+// backslash-separated paths on Windows, and `tagExportsAt` builds
+// `<tag>:<dir>/package.json` from this value: a backslash spelling does
+// not resolve, the read returns undefined, and a floor with an existing
+// release tag would pass on an unverifiable note instead of being
+// checked. Normalize once, where the directory is stored.
+const siblingDirs = new Map(packages.map(({ manifest, path }) => [manifest.name, relative(REPO_ROOT, dirname(path)).replace(/\\/g, '/')]));
 const siblingVersions = new Map(packages.map(({ manifest }) => [manifest.name, manifest.version]));
 const exportsCache = new Map<string, TagExports | undefined>();
 const fixtureCache = new Map<string, unknown>();

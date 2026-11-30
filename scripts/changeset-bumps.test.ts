@@ -188,6 +188,16 @@ describe('siblingMajorAnnounces', () => {
     assert.equal(siblingMajorAnnounces('0.23.0', '1.0.0', '1.0.0', true), false);
   });
 
+  it('rejects a pending patch of a shipped major: the major is its 1.0.0 release, not 1.0.1', () => {
+    // e2e@1.0.0 has shipped and 1.0.1 is pending with no tag of its own:
+    // the exact-version tag check alone reads 1.0.1 as unreleased, but the
+    // major announcement was 1.0.0, so a floor raise to 1.0.1 past the
+    // accepted 0.23.x runners needs its own **Breaking:** minor.
+    assert.equal(siblingMajorAnnounces('0.23.0', '1.0.1', '1.0.1', false), false);
+    assert.equal(siblingMajorAnnounces('0.23.0', '1.0.1', '1.0.1', true), false);
+    assert.equal(siblingMajorAnnounces('0.23.0', '1.1.0', '1.1.0', false), false);
+  });
+
   it('rejects a raise to a version that is not the sibling version, and a raise within one major', () => {
     assert.equal(siblingMajorAnnounces('0.23.0', '1.0.0', '1.0.1', false), false);
     assert.equal(siblingMajorAnnounces('0.23.0', '0.24.0', '0.24.0', false), false);
@@ -263,5 +273,38 @@ describe('collectFloorRaiseInputs', () => {
     assert.equal(inputs.length, 1);
     assert.equal(inputs[0]!.announcedByVersionBump, true);
     assert.deepEqual(floorRaiseProblems(inputs), []);
+  });
+
+  it('fails a floor raise to a pending 1.0.1 after 1.0.0 shipped, even though 1.0.1 has no tag', () => {
+    // The sibling is at 1.0.1 (1.0.0 released, 1.0.1 pending) and web
+    // raises its floor 0.23.0 -> 1.0.1 on a patch. The tag check for the
+    // exact sibling version finds no 1.0.1 tag, but the major already
+    // shipped as 1.0.0, so nothing announces this raise.
+    const patchPackages = [
+      { path: '/repo/packages/e2e/package.json', manifest: { name: 'e2e', version: '1.0.1' } },
+      {
+        path: '/repo/packages/web/package.json',
+        manifest: { name: '@e2e-dev/web', version: '0.16.0', peerDependencies: { e2e: '>=1.0.1 <2' } },
+      },
+    ];
+    const patchReaders: FloorRaiseReaders = {
+      listTags: () => [],
+      showAtTag: (tag: string) => {
+        if (tag === '@e2e-dev/web@0.16.0')
+          return JSON.stringify({ name: '@e2e-dev/web', version: '0.16.0', peerDependencies: { e2e: '>=0.23.0 <1' } });
+        if (tag === 'e2e@1.0.1') return JSON.stringify({ name: 'e2e', version: '1.0.1' });
+        return undefined;
+      },
+      hasReleaseTag: (name: string, version: string) => name === 'e2e' && version === '1.0.0',
+      readChangelog: (packagePath: string) =>
+        packagePath === '/repo/packages/e2e/package.json' ? '## 1.0.0\n\n## 0.23.1\n\n## 0.23.0\n' : undefined,
+    };
+    const { inputs, skipped } = collectFloorRaiseInputs(patchPackages, changesByPackage, new Set(), patchReaders, '/repo');
+    assert.equal(skipped, 0);
+    assert.equal(inputs.length, 1);
+    assert.equal(inputs[0]!.announcedByVersionBump, false);
+    const problems = floorRaiseProblems(inputs);
+    assert.equal(problems.length, 1);
+    assert.match(problems[0]!, /e2e peer floor rises 0\.23\.0 -> 1\.0\.1/);
   });
 });

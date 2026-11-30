@@ -107,14 +107,18 @@ export function versionBumpAnnounces(previousVersion: string, currentVersion: st
  * only a patch bump, so the sibling's major is the announcement. Only while
  * that major is still unreleased (`siblingReleased` false): once its tag
  * exists the major has shipped, and a later floor raise to it is a breaking
- * change of its own that needs a `**Breaking:**` minor.
+ * change of its own that needs a `**Breaking:**` minor. The major is its
+ * `<major>.0.0` release: a floor naming a later patch or minor of the major
+ * (a pending `1.0.1` after `1.0.0` shipped) is a raise of its own, not the
+ * major announcement, even while that exact version has no tag yet, so the
+ * exact-version tag check alone must not let it through.
  */
 export function siblingMajorAnnounces(previousFloor: string, currentFloor: string, siblingVersion: string, siblingReleased: boolean): boolean {
   const previous = parseVersion(previousFloor);
   const current = parseVersion(currentFloor);
   if (previous === undefined || current === undefined) return false;
   if (siblingReleased) return false;
-  return siblingVersion === currentFloor && current[0] !== previous[0];
+  return siblingVersion === currentFloor && current[0] !== previous[0] && current[1] === 0 && current[2] === 0;
 }
 
 /** The latest released version of `name` among `tags` (`<name>@<x.y.z>`), undefined when none exists. The bump check falls back to it when the tag for a package's current version does not exist yet, which is exactly a generated release PR: `version-packages` has already bumped the version, so the current tag is missing and the previous released manifest is the one to compare the floor against. */
