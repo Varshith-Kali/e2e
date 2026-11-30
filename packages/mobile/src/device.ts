@@ -6,10 +6,12 @@
  */
 
 import type { AgentDeviceClient as DeviceSessionClient } from 'agent-device';
-import type { EngineFixtureContext, Locator } from '@e2e-dev/core/engine';
+import { TestError, type EngineFixtureContext, type Locator, type ViewportSize } from '@e2e-dev/core/engine';
 import { appLabel, linkLabel, linkTarget } from './links.ts';
+import { pressRemote, requireRemoteKey, type RemoteKey } from './remote.ts';
+import { pressButton, requireHardwareButton, type HardwareButton } from './buttons.ts';
 import type { DevicePermission, MobilePlatform, PermissionState } from './options.ts';
-import type { DeviceSelection } from './pool.ts';
+import type { DeviceSelection } from './bindings.ts';
 import { unsupported } from './support.ts';
 import type { AgentDeviceSurface, FoldPose, InstallAppOptions, InstalledApp, OpenAppOptions } from './surface.ts';
 
@@ -40,7 +42,7 @@ export type { DeviceSessionClient };
 /** The raw driver session behind `device`; see `Device.unstable_raw`. */
 export interface DeviceSession {
   readonly platform: MobilePlatform;
-  /** The raw driver session name: `e2e-<target>-<worker slot>`, or `<session>-<worker slot>` with the `session` option. */
+  /** The raw driver session name: `e2e-<target>-<worker slot>` (`e2e-<target>-<hostId>-<worker slot>` for a `launch()` host), or `<session>-<worker slot>` with the `session` option. */
   readonly session: string;
   /** The device id: a simulator UDID or an Android serial. */
   readonly deviceId: string;
@@ -89,7 +91,12 @@ export interface Device {
    * on Android, so it goes before the `app.open()` a test starts with.
    */
   setPermission(permission: DevicePermission, state: PermissionState): Promise<void>;
-  /** Sets the simulated location, switching location services on first on Android. */
+  /**
+   * Sets the simulated location, switching location services on first on
+   * Android. A latitude outside -90 to 90, a longitude outside -180 to 180,
+   * or either one not a finite number is `INVALID_ARGUMENT`, before any
+   * device command.
+   */
   setLocation(coordinates: { latitude: number; longitude: number }): Promise<void>;
   /** Turns simulated location off; on Android that is location services off, until the next `setLocation`. */
   clearLocation(): Promise<void>;
@@ -97,6 +104,8 @@ export interface Device {
   setAppearance(mode: 'light' | 'dark'): Promise<void>;
   /** Rotates the device. */
   setOrientation(orientation: DeviceOrientation): Promise<void>;
+  /** Reads the screen size in the coordinate space of screen taps. */
+  viewport(): Promise<ViewportSize>;
   /**
    * Puts a foldable simulator or emulator in a hinge pose. On the iPhone Duo
    * it resolves once agent-device reads the angle back from CoreDevice at
@@ -125,10 +134,12 @@ export interface Device {
    */
   enrollBiometrics(sensor: 'faceid' | 'touchid', enrolled: boolean): Promise<void>;
   /**
-   * Installs a build (an iOS `.app` bundle or an Android `.apk`, resolved
-   * against the project root) on the device; without a path, the target's
-   * `app.appPath`. The engine installs nothing on its own, so a suite that runs
-   * against a build calls this once per device, in a fixture or a test.
+   * Installs an iOS `.app` bundle or Android `.apk` on the device. Relative paths
+   * resolve against the project root. With no path, installs the target's
+   * `app.appPath`. With a remote agent-device daemon from a device provider,
+   * a path absolute on the runner can also name a build on that daemon. It
+   * reports the install error if the build is missing. The engine installs
+   * nothing on its own, so call this once per device in a fixture or test.
    * `reinstall: true` removes the app first so it starts with no data; a
    * plain install replaces the binary and keeps its data. Resolves to the
    * identity to `openApp` it by, which becomes the app `app.open()` launches
@@ -190,6 +201,67 @@ export interface Device {
   home(): Promise<void>;
   /** Navigates back once (in-app back). */
   back(): Promise<void>;
+  /**
+   * Presses one TV remote button: the D-pad's `'up'`, `'down'`, `'left'`,
+   * `'right'`, and `'select'`, `'back'`, `'menu'`, `'home'`, and the media
+   * keys such as `'play-pause'`. Android TV takes every button and an Apple
+   * TV the D-pad, `back`, `menu`, and `home`, where `back` and `menu` are the
+   * same Siri Remote button; any other button or device is
+   * `UNSUPPORTED_CAPABILITY`. A name outside the list is `INVALID_ARGUMENT`.
+   */
+  pressRemote(key: RemoteKey): Promise<void>;
+  /**
+   * Presses one hardware button: `'volume-up'`, `'volume-down'`, or
+   * `'power'`. An Android emulator or phone takes all three, and a physical
+   * iPhone or iPad the volume buttons; an iOS simulator, an Android TV, and
+   * any other device or button is `UNSUPPORTED_CAPABILITY`. A name outside
+   * the list is `INVALID_ARGUMENT`.
+   * It resolves once the press is sent, with no volume level or screen state,
+   * so assert on what the screen shows next.
+   */
+  pressButton(button: HardwareButton): Promise<void>;
+  /**
+   * Shakes the device once: the simulator's shake gesture on an iPhone or
+   * iPad simulator, a swing of the accelerometer on an Android phone or
+   * tablet emulator. `UNSUPPORTED_CAPABILITY` on a physical device and on a
+   * device a provider drives through its own backend. It resolves once the
+   * shake is sent, so assert on what the app shows next.
+   */
+  shake(): Promise<void>;
+  /**
+   * Locks the screen and resolves once the device reports it locked: the
+   * sleep key on an Android phone or tablet, the lock button on an iPhone or
+   * iPad simulator. A screen that is already locked stays locked. A lock
+   * that asks for a PIN, pattern, password, or passcode is locked too, but
+   * `unlock()` refuses it, so the device stays locked until someone unlocks
+   * it by hand: use Swipe on Android and no passcode on iOS.
+   * `UNSUPPORTED_CAPABILITY` on a device agent-device cannot lock (a physical
+   * iPhone or iPad, a TV, a device a provider drives through a backend that
+   * has no lock command), and on an Android device whose screen lock is set
+   * to None, which has no lock screen to show. Android 11 to 15 do not
+   * report that setting, so there the sleep key is sent, the display turns
+   * off, and the lock fails with `ENGINE_FAILURE` after about 5 seconds.
+   * Android 10 and older do not report the lock type either, so a lock or
+   * an unlock that would change the state fails with `ENGINE_FAILURE`
+   * before any key is sent.
+   */
+  lock(): Promise<void>;
+  /**
+   * Unlocks the screen and resolves once the device reports it unlocked.
+   * Nothing brings an app to the front: check the screen you expect next.
+   * Android wakes the screen and dismisses
+   * the keyguard, an iOS simulator swipes up from the bottom edge. A display
+   * that is off turns on even when the screen is not locked (Android always
+   * sends its wake key); an unlocked screen that is on stays as it is. The
+   * exception is an iPhone simulator with an always-on display, such as the
+   * iPhone 17 Pro: the unlock can leave its display off, and on iOS 26.5 the
+   * text a later fill types does not reach the app. It never
+   * enters a PIN, pattern, password, or passcode: a lock that asks for one is
+   * `UNSUPPORTED_CAPABILITY`, and so is a device agent-device cannot lock (a
+   * physical iPhone or iPad, a TV, a device a provider drives through a
+   * backend that has no lock command).
+   */
+  unlock(): Promise<void>;
   /** Accepts or dismisses the visible system alert. */
   alert(action: 'accept' | 'dismiss'): Promise<void>;
   /**
@@ -202,16 +274,54 @@ export interface Device {
    * screen has one, to avoid pressing a button or toggling a checkbox. A
    * control the tree leaves out, such as pressable text, can still be hit. The
    * simulator's "Speed up your typing" tip goes through its Continue button
-   * first. A screen with no clear point above the keyboard, or a keyboard that
-   * outlives both drags, fails with `UNSUPPORTED_CAPABILITY`; the message
-   * names the alternatives (the app's own Done or close control, or pressing
-   * Enter on the field).
+   * first. A screen with no clear point above the keyboard, a keyboard reported
+   * up with no frame and no keyboard element on screen (so no point is known
+   * to be above it), or a keyboard that outlives both drags, fails with
+   * `UNSUPPORTED_CAPABILITY`; the message names the alternatives (the app's
+   * own Done or close control, or pressing Enter on the field).
    */
   dismissKeyboard(): Promise<void>;
+  /**
+   * Whether the soft keyboard is on screen, from a capture (taken again,
+   * within the action timeout, while the keyboard is still moving): what
+   * agent-device reported for it (a visibility probe, a measured or derived
+   * keyboard frame, or proof that there is none), else the keyboard or a key
+   * drawn on screen in the accessibility tree (the suggestion strip alone,
+   * as with a hardware keyboard, is not one). Only agent-device's proof
+   * answers `false`. Fails when the capture cannot answer: `ENGINE_FAILURE`
+   * while the keyboard is moving or the tree is still incomplete,
+   * `UNSUPPORTED_CAPABILITY` when agent-device did not prove the keyboard
+   * absent and the tree lists none. It reads the screen as it is now, so
+   * right after an action that opens or closes the keyboard, poll it with
+   * `expect.poll`. A poll reads again after any error: an `ENGINE_FAILURE`
+   * clears once the keyboard settles, while an `UNSUPPORTED_CAPABILITY`
+   * that lasts (a provider that cannot read the keyboard at all) makes the
+   * poll wait out its whole timeout before it fails.
+   * Changes nothing on the device.
+   */
+  isKeyboardShown(): Promise<boolean>;
   /** Reads the clipboard. */
   clipboard(): Promise<string>;
   /** Writes the clipboard. */
   setClipboard(text: string): Promise<void>;
+}
+
+/**
+ * The coordinates `device.setLocation` was given, or `INVALID_ARGUMENT`
+ * naming the one out of range. agent-device refuses the same values, but as
+ * a device failure.
+ */
+function requireCoordinates(coordinates: unknown): { latitude: number; longitude: number } {
+  const given = typeof coordinates === 'object' && coordinates !== null ? (coordinates as Record<string, unknown>) : {};
+  return { latitude: coordinate(given, 'latitude', 90), longitude: coordinate(given, 'longitude', 180) };
+}
+
+/** One coordinate within ±`limit`, or `INVALID_ARGUMENT` showing what was given. */
+function coordinate(given: Record<string, unknown>, name: 'latitude' | 'longitude', limit: number): number {
+  const value = given[name];
+  if (typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= limit) return value;
+  const shown = typeof value === 'string' ? JSON.stringify(value) : typeof value === 'object' && value !== null ? `type ${typeof value}` : String(value);
+  throw new TestError('INVALID_ARGUMENT', `device.setLocation: ${name} must be a finite number from -${limit} to ${limit}, got ${shown}`);
 }
 
 /** The raw driver session a surface is bound to: `device.unstable_raw`, and what `unstable_deviceSession()` hands a custom tool. */
@@ -261,7 +371,8 @@ export function createDeviceFixture(surface: AgentDeviceSurface, context: Engine
     async setPermission(permission, state) {
       await surface.setPermission(permission, state, context.signal);
     },
-    async setLocation({ latitude, longitude }) {
+    async setLocation(coordinates) {
+      const { latitude, longitude } = requireCoordinates(coordinates);
       // Android reads a fix only while location services are on, and
       // `clearLocation` switched them off for good on the emulator (the
       // setting outlives the app); iOS has no such switch.
@@ -294,6 +405,10 @@ export function createDeviceFixture(surface: AgentDeviceSurface, context: Engine
     },
     async setOrientation(orientation) {
       await surface.screenCommand('device.setOrientation', (client) => client.command.orientation({ ...surface.selection(), orientation }), context.signal);
+    },
+    async viewport() {
+      const operation = context.operation();
+      return surface.viewport(operation, surface.inputBudget('device.viewport', operation));
     },
     async fold(pose) {
       await surface.fold(pose, context.signal);
@@ -350,11 +465,33 @@ export function createDeviceFixture(surface: AgentDeviceSurface, context: Engine
     async back() {
       await surface.screenCommand('device.back', (client) => client.command.back({ ...surface.settleOptions }), context.signal);
     },
+    async pressRemote(key) {
+      requireRemoteKey(key);
+      const input = surface.inputBudget('device.pressRemote', { timeoutMs: context.timeouts.action, signal: context.signal });
+      await surface.screenCommand('device.pressRemote', (client) => input.send(() => pressRemote(client, key, surface.selection())), context.signal);
+    },
+    async pressButton(button) {
+      requireHardwareButton(button);
+      const input = surface.inputBudget('device.pressButton', { timeoutMs: context.timeouts.action, signal: context.signal });
+      await surface.screenCommand('device.pressButton', (client) => input.send((signal) => pressButton(client, button, surface.selection(), signal)), context.signal);
+    },
+    async shake() {
+      await surface.screenCommand('device.shake', (client) => client.command.shake(surface.selection()), context.signal);
+    },
+    async lock() {
+      await surface.screenCommand('device.lock', (client) => client.command.lockScreen({ ...surface.selection(), action: 'lock' }), context.signal);
+    },
+    async unlock() {
+      await surface.screenCommand('device.unlock', (client) => client.command.lockScreen({ ...surface.selection(), action: 'unlock' }), context.signal);
+    },
     async alert(action) {
       await surface.screenCommand('device.alert', (client) => client.command.alert({ ...surface.selection(), action }), context.signal);
     },
     async dismissKeyboard() {
       await surface.dismissKeyboard(context.signal, surface.inputBudget('device.dismissKeyboard', { timeoutMs: context.timeouts.action, signal: context.signal }));
+    },
+    async isKeyboardShown() {
+      return surface.keyboardShown(context.signal, surface.inputBudget('device.isKeyboardShown', { timeoutMs: context.timeouts.action, signal: context.signal }));
     },
     async clipboard() {
       const result = await surface.command(
@@ -377,6 +514,7 @@ export function createDeviceFixture(surface: AgentDeviceSurface, context: Engine
     clearLocation: action,
     setAppearance: { ...action, label: (mode) => mode },
     setOrientation: { ...action, label: (orientation) => orientation },
+    viewport: action,
     fold: { ...action, label: (pose) => pose },
     setBiometrics: action,
     enrollBiometrics: action,
@@ -390,8 +528,15 @@ export function createDeviceFixture(surface: AgentDeviceSurface, context: Engine
     foregroundApp: action,
     home: action,
     back: action,
+    pressRemote: { ...action, label: (key) => key },
+    // A JavaScript caller can pass a key code; the label must still be text, so the step records the refusal.
+    pressButton: { ...action, label: (button) => String(button) },
+    shake: action,
+    lock: action,
+    unlock: action,
     alert: { ...action, label: (value) => value },
     dismissKeyboard: action,
+    isKeyboardShown: action,
     clipboard: action,
     setClipboard: { ...action, label: (text) => `${text.length} chars` },
   });

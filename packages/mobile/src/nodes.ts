@@ -117,11 +117,38 @@ export function mayTakeText(node: SemanticNode): boolean {
   return children.length > 0 && children.every((child) => child.role === 'text' && child.children === undefined);
 }
 
+/** Roles `toBeEmpty` reads by value, as Playwright reads an input or textarea. */
+const FIELD_ROLES: ReadonlySet<string> = new Set(['textbox', 'searchbox']);
+
+/**
+ * The node a locate hands the harness, with the `empty` state `toBeEmpty`
+ * reads: empty when it holds no content (`holdsContent`). A secure field gets
+ * no state, as it withholds its value. Observations leave the state out: it
+ * is no use to the model.
+ */
+export function withEmptyState(node: SemanticNode): SemanticNode {
+  if (node.states?.secure === true) return node;
+  return { ...node, states: { ...node.states, empty: !holdsContent(node) } };
+}
+
+/**
+ * Whether the node holds content: a text field its value, as it is, so its
+ * label or hint never counts; a secure field nothing, so a container does not
+ * tell whether one is filled; any other node its own text or value, or any
+ * node below it that holds content. Fields go by role, not `mayTakeText`: an
+ * iOS `other` holding only text is as often a container as a drawn field.
+ */
+function holdsContent(node: SemanticNode): boolean {
+  if (node.states?.secure === true) return false;
+  if (node.role !== undefined && FIELD_ROLES.has(node.role)) return (node.value ?? '') !== '';
+  return (node.text ?? '').trim() !== '' || (node.value ?? '').trim() !== '' || (node.children ?? []).some(holdsContent);
+}
+
 const CHECKABLE_ROLES = new Set(['switch', 'checkbox']);
 const CHECKED_VALUES = new Set(['1', 'on', 'true', 'checked', 'selected']);
 const UNCHECKED_VALUES = new Set(['0', 'off', 'false', 'unchecked']);
 /** Platform element types that are the soft keyboard or one of its keys, as agent-device names them. */
-export const KEYBOARD_KINDS: ReadonlySet<string> = new Set(['keyboard', 'key']);
+const KEYBOARD_KINDS: ReadonlySet<string> = new Set(['keyboard', 'key']);
 
 /**
  * Whether a raw node is the soft keyboard: the keyboard element or one of
@@ -131,6 +158,42 @@ export const KEYBOARD_KINDS: ReadonlySet<string> = new Set(['keyboard', 'key']);
  */
 function isKeyboardElement(node: RawNode): boolean {
   return KEYBOARD_KINDS.has(kindOf(node)) || node.identifier === 'SystemInputAssistantView';
+}
+
+/**
+ * Whether the tree lists the soft keyboard drawn on screen: a keyboard or a
+ * key with a nonzero frame that overlaps the screen. The suggestion strip
+ * alone is not one: with a hardware keyboard, XCTest lists the strip and no
+ * keys. A keyboard left in the tree off screen after it was dismissed is not
+ * one either, and with no viewport and no window to bound the screen nothing
+ * counts, since the tree's own extent would hold the keyboard it is asked
+ * about.
+ */
+export function keyboardOnScreen(nodes: readonly RawNode[], viewport: ViewportSize | undefined): boolean {
+  const screen = viewport ?? screenOf(nodes);
+  return screen !== undefined && onScreenRects(drawnKeyboardRects(nodes, (node) => KEYBOARD_KINDS.has(kindOf(node))), screen).length > 0;
+}
+
+/**
+ * The top edge of the highest keyboard element drawn on `viewport`, the
+ * suggestion strip included, so a drag that starts above it starts on
+ * neither the keys nor the strip; undefined when there is none.
+ */
+export function keyboardElementsTop(nodes: readonly RawNode[], viewport: ViewportSize): number | undefined {
+  const onScreen = onScreenRects(drawnKeyboardRects(nodes), viewport);
+  return onScreen.length === 0 ? undefined : Math.min(...onScreen.map((rect) => rect.y));
+}
+
+/** The rects that overlap a screen of this size. */
+function onScreenRects(rects: readonly Rect[], screen: ViewportSize): Rect[] {
+  return rects.filter((rect) => rect.x < screen.width && rect.x + rect.width > 0 && rect.y < screen.height && rect.y + rect.height > 0);
+}
+
+/** The frames of the tree's drawn nodes (a nonzero frame, not hidden from the user) that `include` picks, by default every keyboard element. */
+function drawnKeyboardRects(nodes: readonly RawNode[], include: (node: RawNode) => boolean = isKeyboardElement): Rect[] {
+  return nodes.flatMap((node) =>
+    node.rect !== undefined && node.rect.width > 0 && node.rect.height > 0 && node.visibleToUser !== false && include(node) ? [node.rect] : [],
+  );
 }
 
 /**
@@ -149,11 +212,7 @@ export function keyboardBand(
 ): Rect | undefined {
   if (fact?.kind === 'visible' || fact?.kind === 'derived') return fact.frame;
   if (fact?.kind === 'absent' || fact?.kind === 'tree-rejected' || (fact?.kind === 'visibility-only' && !fact.visible)) return undefined;
-  const boards = nodes.flatMap((node) =>
-    node.rect !== undefined && node.rect.width > 0 && node.rect.height > 0 && node.visibleToUser !== false && isKeyboardElement(node)
-      ? [node.rect]
-      : [],
-  );
+  const boards = drawnKeyboardRects(nodes);
   if (boards.length === 0) return undefined;
   const left = Math.min(...boards.map((rect) => rect.x));
   const right = Math.max(...boards.map((rect) => rect.x + rect.width));
@@ -311,9 +370,14 @@ function isAndroidClass(type: string | undefined): boolean {
   return type !== undefined && type.includes('.');
 }
 
+/** An element type without the `XCUIElementType` prefix a WebDriver-backed iOS snapshot may carry. */
+function elementType(type: string): string {
+  return type.replace(/^XCUIElementType(?=[A-Z])/, '');
+}
+
 /** One element-type spelling for `NavigationBar`, `XCUIElementTypeNavigationBar`, `navigation-bar`, and `android.widget.NavigationBar` alike. */
-export function normalizeKind(type: string): string {
-  const simple = type.slice(type.lastIndexOf('.') + 1).replace(/^XCUIElementType(?=[A-Z])/, '');
+function normalizeKind(type: string): string {
+  const simple = elementType(type.slice(type.lastIndexOf('.') + 1));
   return simple
     .replaceAll(/([a-z0-9])([A-Z])/g, '$1-$2')
     .replaceAll(/[\s_]+/g, '-')
@@ -336,16 +400,62 @@ function roleOf(kind: string, android: boolean, parentKind: string | undefined):
 }
 
 /**
+ * The kind of the nearest ancestor that is not an `Other` wrapper. XCTest can
+ * nest a tab bar's buttons in one, as it does for the whole app after a
+ * document picker closes, and the tab bar still says what they are.
+ */
+function containerKind(parent: ProjectedNode | undefined): string | undefined {
+  let node = parent;
+  while (node?.kind === 'other') node = node.parent;
+  return node?.kind;
+}
+
+/**
  * The role an app declared beside the platform's class: Android's heading
  * flag (React Native's `accessibilityRole="header"`), else the localized role
  * description React Native writes for the roles Android has no class for
  * (`Tab`, `Tab List`, `Radio Group`), read through the words it spells into
  * an iOS value. Undefined when neither names a contract role.
+ *
+ * `Link` is not among those words: iOS reports a link as a `Link` element,
+ * which is a `link` already. On Android a `Link`-described node is a `link`
+ * unless it only echoes its link span ({@link echoedLinks}).
  */
-function describedRole(source: RawNode): string | undefined {
+function describedRole(source: RawNode, echoesLink: boolean): string | undefined {
   if (source.heading === true) return 'heading';
   if (source.roleDescription === undefined) return undefined;
+  if (describesLink(source)) return echoesLink ? undefined : 'link';
   return REACT_NATIVE_ROLE_DESCRIPTIONS[source.roleDescription.toLowerCase()];
+}
+
+/** Whether React Native described a node as a `Link` (`role="link"`). */
+function describesLink(node: RawNode): boolean {
+  return node.roleDescription?.toLowerCase() === 'link';
+}
+
+/**
+ * The link spans that echo the `Text` they sit in, each with that `Text`'s
+ * position. Before React Native 0.84, a `Text` with `role="link"`
+ * (expo-router's `Link`) holds a virtual `Button` child for its link span,
+ * described as a `Link` and named by the span's text. A tap on the text lands on
+ * that button, so the button is the link and the text keeps its class role,
+ * also when an `accessibilityLabel` gives the text a different name.
+ */
+function echoedLinks(raw: readonly RawNode[], parents: readonly (number | undefined)[]): ReadonlyMap<number, number> {
+  const echoes = new Map<number, number>();
+  raw.forEach((node, position) => {
+    const parent = parents[position];
+    if (parent === undefined || !describesLink(node) || kindOf(node) !== 'button') return;
+    const text = raw[parent] as RawNode;
+    const name = rawName(node);
+    if (name !== undefined && describesLink(text) && nonEmpty(text.label) === name) echoes.set(position, parent);
+  });
+  return echoes;
+}
+
+/** The name an Android node goes by: its content description, else its label. */
+function rawName(node: RawNode): string | undefined {
+  return nonEmpty(node.contentDescription) ?? nonEmpty(node.label);
 }
 
 /**
@@ -394,6 +504,41 @@ function nonEmpty(value: string | undefined): string | undefined {
 }
 
 /**
+ * What `getAttribute` reads on a device node, under the names an Appium
+ * suite asks for:
+ * - `label`: the accessibility label, as Detox defines it. On iOS the label;
+ *   on Android the content description, else the node's text. An Android
+ *   field showing only its hint has no `text` key and gets no `label`. An
+ *   empty described field has `text: ""` and keeps `label` and `content-desc`.
+ * - `resource-id`: the test id (Android resource id, iOS accessibility identifier).
+ * - `class`: the Android class, or the iOS element type without its
+ *   `XCUIElementType` prefix. Also the tag name.
+ * - `content-desc`: Android only.
+ * - `placeholder`.
+ *
+ * Undefined when the node carries none of them.
+ */
+function nodeAttributes(
+  source: RawNode,
+  android: boolean,
+  projected: { readonly identifier: string | undefined; readonly placeholder: string | undefined },
+): Record<string, string> | undefined {
+  const description = nonEmpty(source.contentDescription);
+  const descriptionOnly = source.text === '' ? nonEmpty(source.label) : undefined;
+  const contentDescription = android ? (description ?? descriptionOnly) : undefined;
+  const ownText = source.hintShowing === true ? undefined : nonEmpty(source.label);
+  const entries: [string, string | undefined][] = [
+    ['label', android ? (contentDescription ?? ownText) : nonEmpty(source.label)],
+    ['resource-id', projected.identifier],
+    ['class', nonEmpty(source.type === undefined ? undefined : elementType(source.type))],
+    ['content-desc', contentDescription],
+    ['placeholder', projected.placeholder],
+  ];
+  const present = entries.filter((entry): entry is [string, string] => entry[1] !== undefined);
+  return present.length === 0 ? undefined : Object.fromEntries(present);
+}
+
+/**
  * A node the platform reports as editable takes typed text whatever its
  * class, so a custom input view, or a class the maps do not know, is a
  * `textbox` rather than its verbatim kind; a role that already takes text
@@ -404,6 +549,23 @@ function nonEmpty(value: string | undefined): string | undefined {
 function editableRole(role: string | undefined, editable: boolean | undefined): string | undefined {
   if (editable !== true) return role;
   return role !== undefined && TEXT_INPUT_ROLES.has(role) ? role : 'textbox';
+}
+
+/**
+ * A text field's read-only state, where the platform says whether it takes
+ * text: Android's `TextView.isTextEditable()`. iOS has no such fact:
+ * agent-device fills in `editable: true` for every text field and text view
+ * from its element type, so an iOS node carries no state rather than call a
+ * read-only text view editable. agent-device leaves the flag out where it does
+ * not know, and so does the node. A combobox is editable only when the
+ * platform says it takes text; a picker that takes none is not read-only, so
+ * it gets no state.
+ */
+function readOnlyState(role: string | undefined, editable: boolean | undefined, android: boolean): { readonly?: boolean } {
+  if (!android || editable === undefined) return {};
+  if (role === 'combobox') return editable ? { readonly: false } : {};
+  if (role !== 'textbox' && role !== 'searchbox') return {};
+  return { readonly: !editable };
 }
 
 function checkedOf(role: string | undefined, value: string | undefined): boolean | undefined {
@@ -523,6 +685,8 @@ export function projectSnapshot(
 ): ProjectedSnapshot {
   const viewport = options.viewport ?? viewportOf(raw);
   const parents = parentPositions(raw);
+  const echoes = echoedLinks(raw, parents);
+  const echoedTexts = new Set(echoes.values());
   const children = new Map<number, number[]>();
   const roots: number[] = [];
   parents.forEach((parent, position) => {
@@ -548,7 +712,7 @@ export function projectSnapshot(
     // `Other`: it is the role the app declared, and iOS had no trait for it.
     // Only an `Other` carries that encoding; a native control's value is its own.
     const spelled = android || kind !== 'other' ? undefined : reactNativeValue(source.value);
-    const role = editableRole(spelled?.role ?? describedRole(source) ?? roleOf(kind, android, parent?.kind), source.editable);
+    const role = editableRole(spelled?.role ?? describedRole(source, echoedTexts.has(position)) ?? roleOf(kind, android, containerKind(parent)), source.editable);
     const editable = source.editable === true || (role !== undefined && TEXT_INPUT_ROLES.has(role));
     const value = showsHint(source, android, editable) ? '' : spelled === undefined ? source.value : spelled.value;
     // iOS names a secure field by class; UIAutomator flags a password
@@ -562,6 +726,7 @@ export function projectSnapshot(
     const label = folded === undefined ? nonEmpty(source.label) : folded.label;
     const name = nonEmpty(source.contentDescription) ?? label;
     const placeholder = folded?.placeholder ?? nonEmpty(source.placeholder);
+    const attributes = nodeAttributes(source, android, { identifier, placeholder });
     const projected: { node: SemanticNode | undefined } = { node: undefined };
     const entry: ProjectedNode = {
       id,
@@ -576,14 +741,19 @@ export function projectSnapshot(
     index.push(entry);
     const childNodes = kids.filter((child) => child !== folded?.child).map((child) => build(child, entry, onKeyboard));
     const covered = !onKeyboard && source.focused !== true && underKeyboard(source.rect, options.keyboard) && childNodes.every((child) => child.states?.hidden === true);
+    // An echoing link span takes the disabled state of its `Text`, which
+    // React Native sets on the `Text` alone.
+    const echoedText = echoes.get(position);
+    const disabled = source.enabled === false || (echoedText !== undefined && (raw[echoedText] as RawNode).enabled === false);
     const states = {
-      ...(source.enabled === false ? { disabled: true } : {}),
+      ...(disabled ? { disabled: true } : {}),
       ...(source.selected === true ? { selected: true } : {}),
       ...(source.focused === true ? { focused: true } : {}),
       ...(source.visibleToUser === false || covered ? { hidden: true } : {}),
       ...(secure ? { secure: true } : {}),
       ...(checked === undefined ? {} : { checked }),
       ...(spelled?.states.expanded === undefined ? {} : { expanded: spelled.states.expanded }),
+      ...readOnlyState(role, source.editable, android),
     };
     const node: SemanticNode = {
       ref: { id, revision: '' },
@@ -606,7 +776,7 @@ export function projectSnapshot(
         : { value }),
       ...(secure ? { inputPurpose: 'password' as const } : {}),
       ...(Object.keys(states).length === 0 ? {} : { states }),
-      ...(placeholder === undefined ? {} : { attributes: { placeholder } }),
+      ...(attributes === undefined ? {} : { attributes }),
       // The accessibility identifier (iOS) or resource id (Android) is the node's test id.
       ...(identifier === undefined ? {} : { testId: identifier }),
       ...(source.rect === undefined ? {} : { rect: { ...source.rect } }),
@@ -676,15 +846,7 @@ function quoteTerm(value: string): string {
  * snapshot with no geometry at all.
  */
 export function viewportOf(raw: readonly RawNode[]): ViewportSize | undefined {
-  // The largest window, not the first: a system bar can be a window too, and
-  // a 63-pixel screen would keep every bar as "too tall to be a bar".
-  let screen: ViewportSize | undefined;
-  for (const node of raw) {
-    if (!SCREEN_KINDS.has(kindOf(node)) || node.rect === undefined) continue;
-    const { width, height } = node.rect;
-    if (width <= 0 || height <= 0) continue;
-    if (screen === undefined || width * height > screen.width * screen.height) screen = { width, height };
-  }
+  const screen = screenOf(raw);
   if (screen !== undefined) return screen;
   let width = 0;
   let height = 0;
@@ -694,6 +856,20 @@ export function viewportOf(raw: readonly RawNode[]): ViewportSize | undefined {
     height = Math.max(height, node.rect.y + node.rect.height);
   }
   return width > 0 && height > 0 ? { width, height } : undefined;
+}
+
+/** The screen's logical size from the largest application or window node; undefined when the tree has none. */
+function screenOf(raw: readonly RawNode[]): ViewportSize | undefined {
+  // The largest window, not the first: a system bar can be a window too, and
+  // a 63-pixel screen would keep every bar as "too tall to be a bar".
+  let screen: ViewportSize | undefined;
+  for (const node of raw) {
+    if (!SCREEN_KINDS.has(kindOf(node)) || node.rect === undefined) continue;
+    const { width, height } = node.rect;
+    if (width <= 0 || height <= 0) continue;
+    if (screen === undefined || width * height > screen.width * screen.height) screen = { width, height };
+  }
+  return screen;
 }
 
 /**

@@ -7,8 +7,11 @@ import {
   type NodeRef,
   type OperationContext,
   type PointerAction,
+  type ScrollEdge,
   type SemanticNode,
+  type ViewportIntersection,
   type ViewportPoint,
+  type ViewportSize,
 } from '../engine/surface.ts';
 import {
   asEngineError,
@@ -20,13 +23,24 @@ import {
   type ErrorDetails,
 } from '../internal/errors.ts';
 import { requireKey } from '../internal/keys.ts';
+import { isPixelPoint, resolveScreenPoint } from '../internal/geometry.ts';
 import { describeExpression, expressionHints, filterSpine } from './expression.ts';
-import { abortError, cancelledError, Deadline, POLL_INTERVAL_MS, pollDelay, ReadWindow, sleep, StepDeadline, stepTimeout } from '../internal/time.ts';
+import { abortError, cancelledError, Deadline, POLL_INTERVAL_MS, pollDelay, pollReads, ReadWindow, sleep, StepDeadline, stepTimeout } from '../internal/time.ts';
 import { timestamp } from '../internal/ids.ts';
 import { obj } from '../internal/objects.ts';
 import { targetLabel } from '../cache/trace.ts';
 import type { AttemptBudget } from '../run/budget.ts';
 import type { StepEvent } from '../run/steps.ts';
+import type { ScreenPoint } from '../types.ts';
+
+/** A pointer action as a test names it: its `target`, if any, may be a percentage of the viewport. */
+type ScreenPointerAction = WithScreenTarget<PointerAction>;
+
+/** Each action in the union, with `target` typed as a `ScreenPoint`. */
+type WithScreenTarget<A> = { readonly [K in keyof A]: K extends 'target' ? ScreenPoint : A[K] };
+
+/** A tuple of `ScreenPoint`s, each resolved to CSS pixels. */
+type InPixels<P extends readonly ScreenPoint[]> = { readonly [K in keyof P]: ViewportPoint };
 
 /** Canonical visibility predicate over a semantic node snapshot. */
 export function isNodeVisible(node: SemanticNode | null): node is SemanticNode {
@@ -200,6 +214,14 @@ export class LocatorEngine {
    */
   private checkAction(action: LocatorAction): void {
     if (!this.session.actions.has(action.kind)) {
+      if (action.kind === 'setInputFilePayloads') {
+        throw new ConfigurationError(
+          'UNSUPPORTED_CAPABILITY',
+          `in-memory files for setInputFiles are not available on this target; update its engine${
+            this.session.actions.has('setInputFiles') ? ' or pass a file path' : ''
+          }`,
+        );
+      }
       throw new ConfigurationError(
         'UNSUPPORTED_CAPABILITY',
         `the "${action.kind}" action is not available on this target: its engine declares ${
@@ -217,7 +239,7 @@ export class LocatorEngine {
   }
 
   /** Refuses a pointer action the session would refuse: an undeclared kind is `UNSUPPORTED_CAPABILITY`. */
-  private checkPointerAction(action: PointerAction): void {
+  private checkPointerAction(action: Pick<PointerAction, 'kind'>): void {
     if (!this.session.pointerActions.has(action.kind)) {
       throw new ConfigurationError(
         'UNSUPPORTED_CAPABILITY',
@@ -254,7 +276,8 @@ export class LocatorEngine {
           if (missingFrame === 'empty' && engineError.code === 'FRAME_NOT_FOUND') return [];
           if (!reads.deadline.expired()) {
             retried = cause;
-            await sleep(pollDelay(Date.now() - startedMs), this.signal);
+            const now = Date.now();
+            await sleep(Math.min(pollDelay(now - startedMs), reads.deadline.remaining(now)), this.signal);
             continue;
           }
         }
@@ -416,14 +439,48 @@ if (sampled && reads.cutOff(cause)) throw await notFound(cause);
    * Reads one node for polling surfaces; returns null while zero matches.
    * A poll that waits for absence passes `missingFrame: 'empty'`: nothing
    * under a frame that is not in the document is attached, so the sample is
-   * zero matches rather than a wait for the frame.
+   * zero matches rather than a wait for the frame. A ref that went stale
+   * before it was read is `stale`, one match with no node: a poll for
+   * absence samples again instead of reading the node as gone.
    */
   async tryRead(
     expression: LocatorExpression,
     reads: ReadWindow,
     missingFrame: MissingFrame = 'wait',
-  ): Promise<{ node: SemanticNode | null; count: number }> {
+  ): Promise<{ node: SemanticNode | null; count: number; stale: boolean }> {
     return this.readOne(expression, reads, missingFrame);
+  }
+
+  /**
+   * Reads the one current match and measures how much of it is inside the
+   * viewport, for `toBeInViewport`: one resolve, one read from it, and one
+   * measure of the same ref, all inside `reads`, never a second observation.
+   * Zero matches or a missing frame read as no node. A ref that went stale
+   * before it was read or measured is `stale`, so the poll samples again
+   * instead of reading the node as gone. An engine that cannot measure is
+   * refused before the resolve, so a missing match never hides it.
+   */
+  async readViewport(
+    expression: LocatorExpression,
+    reads: ReadWindow,
+  ): Promise<{ node: SemanticNode | null; count: number; stale: boolean; intersection?: ViewportIntersection }> {
+    if (!this.session.measuresViewport) {
+      throw new ConfigurationError(
+        'UNSUPPORTED_CAPABILITY',
+        'toBeInViewport is not available on this target: its engine does not implement viewportIntersection',
+      );
+    }
+    const { node, count, stale } = await this.readOne(expression, reads, 'empty');
+    if (node === null) return { node, count, stale };
+    try {
+      const intersection = await reads.read((timeoutMs) =>
+        this.session.viewportIntersection(node.ref, this.readOperation(timeoutMs)),
+      );
+      return { node, count, stale, intersection };
+    } catch (cause) {
+      if (asEngineError(cause)?.code === 'NODE_STALE') return { node, count, stale: true };
+      throw translateLocatorError(cause, expression);
+    }
   }
 
   /**
@@ -436,19 +493,24 @@ if (sampled && reads.cutOff(cause)) throw await notFound(cause);
     return node;
   }
 
+  /**
+   * Resolves and reads the one current match. A ref superseded between the
+   * resolve and the read is one match with no node and `stale` set: a poll
+   * samples again, and `readNow` reads it as gone.
+   */
   private async readOne(
     expression: LocatorExpression,
     reads: ReadWindow,
     missingFrame: MissingFrame,
-  ): Promise<{ node: SemanticNode | null; count: number }> {
+  ): Promise<{ node: SemanticNode | null; count: number; stale: boolean }> {
 const ref = await this.singleOf(await this.resolveOnce(expression, reads, missingFrame), expression);
-    if (ref === null) return { node: null, count: 0 };
+    if (ref === null) return { node: null, count: 0, stale: false };
     try {
       const node = await reads.read((timeoutMs) => this.session.read(ref, this.readOperation(timeoutMs)));
-      return { node, count: 1 };
+      return { node, count: 1, stale: false };
     } catch (cause) {
       if (asEngineError(cause)?.code === 'NODE_STALE') {
-        return { node: null, count: 0 };
+        return { node: null, count: 1, stale: true };
       }
       throw translateLocatorError(cause, expression);
     }
@@ -466,6 +528,11 @@ const ref = await this.singleOf(await this.resolveOnce(expression, reads, missin
     timeoutMs?: number,
   ): Promise<void> {
     await this.performUntil(expression, action, this.deadline(timeoutMs));
+  }
+
+  /** Reports whether the target engine declares this locator action. */
+  supports(kind: LocatorAction['kind']): boolean {
+    return this.session.actions.has(kind);
   }
 
   /**
@@ -495,10 +562,100 @@ const ref = await this.singleOf(await this.resolveOnce(expression, reads, missin
     );
   }
 
+  /**
+   * Scrolls a container to an edge within one deadline: the node `expression`
+   * names, or the screen's container when there is none. A scroll that ran
+   * out of budget (an engine timeout, or input that may have landed) did not
+   * reach the edge; an engine stops a little before the deadline, so that is
+   * said whether or not it has passed, with the engine's reason, which tells
+   * a list still moving from a stuck read, and names the step's timeout
+   * rather than the time the engine took. Only the scroll's own failure is
+   * read that way: a locate or a first observation that ran out stays what
+   * it was.
+   */
+  async scrollTo(expression: LocatorExpression | undefined, edge: ScrollEdge, timeoutMs?: number): Promise<void> {
+    const action = { kind: 'scrollTo', edge } as const;
+    this.checkAction(action);
+    const deadline = this.deadline(timeoutMs);
+    const target = expression === undefined ? '' : `: ${describeExpression(expression)}`;
+    const notReached = (cause: unknown): TestError | undefined => {
+      const engineError = asEngineError(cause);
+      if (engineError?.code !== 'OPERATION_TIMEOUT' && engineError?.code !== 'ACTION_MAY_HAVE_COMMITTED') return undefined;
+      return new TestError('ACTION_FAILED', `scrollTo('${edge}') did not reach the edge within ${deadline.endsAt - deadline.startedAt}ms (${engineError.message})${target}`, { cause });
+    };
+    if (expression === undefined) await this.scrollScreenTo(action, deadline, notReached);
+    else await this.performUntil(expression, action, deadline, notReached);
+  }
+
+  /**
+   * The screen's `scrollTo`: on the observation root, observing first when
+   * none has named it, recorded as an engine event like a node action.
+   */
+  private async scrollScreenTo(
+    action: Extract<LocatorAction, { kind: 'scrollTo' }>,
+    deadline: Deadline,
+    notReached: (cause: unknown) => TestError | undefined,
+  ): Promise<void> {
+    const startedAt = timestamp();
+    const startedMs = Date.now();
+    const fail = (failure: Error & { readonly code: string }): never => {
+      this.recordEvent({
+        kind: 'engine',
+        name: action.kind,
+        startedAt,
+        durationMs: Date.now() - startedMs,
+        status: this.signal.aborted ? 'cancelled' : 'failed',
+        code: failure.code,
+        detail: `scrollTo ${action.edge} on the screen`,
+      });
+      throw failure;
+    };
+    let root: NodeRef;
+    try {
+      root = await this.session.rootRef(this.operationWithin(deadline));
+    } catch (cause) {
+      return fail(translateLocatorError(cause));
+    }
+    if (deadline.expired()) return fail(this.lateAction(action.kind, 'the screen'));
+    try {
+      await this.session.perform(root, action, this.operationWithin(deadline));
+    } catch (cause) {
+      return fail(notReached(cause) ?? translateLocatorError(cause));
+    }
+    this.recordEvent({
+      kind: 'engine',
+      name: action.kind,
+      startedAt,
+      durationMs: Date.now() - startedMs,
+      status: 'passed',
+      detail: `scrollTo ${action.edge} on the screen`,
+    });
+  }
+
   /** Performs one pointer action at a viewport point, with no node behind it. */
-  async performAt(point: ViewportPoint, action: PointerAction, timeoutMs?: number): Promise<void> {
+  async performAt(point: ScreenPoint, action: ScreenPointerAction, timeoutMs?: number): Promise<void> {
     this.checkPointerAction(action);
-    await this.dispatchAt(point, action, this.deadline(timeoutMs));
+    const deadline = this.deadline(timeoutMs);
+
+    if (!('target' in action)) {
+      const [at] = await this.inPixels([point], deadline);
+      await this.dispatchAt(at, action, deadline);
+      return;
+    }
+    const [from, to] = await this.inPixels([point, action.target], deadline);
+    await this.dispatchAt(from, { ...action, target: to }, deadline);
+  }
+
+  /** The points in CSS pixels, with one viewport read if any of them is a percentage. */
+  private async inPixels<const P extends readonly ScreenPoint[]>(points: P, deadline: Deadline): Promise<InPixels<P>> {
+    if (points.every(isPixelPoint)) return points as InPixels<P>;
+    const viewport = await this.viewport(deadline);
+    return points.map((point) => resolveScreenPoint(point, viewport)) as InPixels<P>;
+  }
+
+  /** The viewport size, read from one screen observation. */
+  private async viewport(deadline: Deadline): Promise<ViewportSize> {
+    return (await this.session.observe(this.operationWithin(deadline))).viewport;
   }
 
   /**
@@ -520,31 +677,35 @@ const ref = await this.singleOf(await this.resolveOnce(expression, reads, missin
     if (this.session.actions.has('scrollIntoView')) {
       await this.performUntil(expression, { kind: 'scrollIntoView' }, deadline);
     }
-    const notVisible = (cause?: unknown) =>
-      new TestError('LOCATOR_NOT_FOUND', `locator did not become visible with a box to act within: ${describeExpression(expression)}`, {
-        details: locatorDetails(expression, deadline.elapsed()),
-        ...(cause === undefined ? {} : { cause }),
-      });
-    const reads = this.reads(deadline);
-    const pollStartedMs = Date.now();
-    let sampled = false;
-    for (;;) {
-      let node: SemanticNode | null;
-      try {
-        ({ node } = await this.tryRead(expression, reads));
-      } catch (cause) {
-        if (sampled && reads.cutOff(cause)) throw notVisible(cause);
-        throw cause;
-      }
-      sampled = true;
-      if (isNodeVisible(node) && node.rect !== undefined) {
-        const origin = node.origin ?? node.rect;
-        await this.dispatchAt({ x: origin.x + offset.x, y: origin.y + offset.y }, action, deadline);
-        return;
-      }
-      if (deadline.expired()) throw notVisible();
-      await sleep(pollDelay(Date.now() - pollStartedMs), this.signal);
-    }
+    let origin: ViewportPoint | undefined;
+    await pollReads({
+      deadline,
+      signal: this.signal,
+      negated: false,
+      reads: this.reads(deadline),
+      evaluate: async (reads) => {
+        // A box read at the deadline could never be tapped: skip the read so the wait ends as LOCATOR_NOT_FOUND.
+        if (deadline.expired()) return false;
+        const { node } = await this.tryRead(expression, reads);
+        if (!isNodeVisible(node) || node.rect === undefined) return false;
+        origin = node.origin ?? node.rect;
+        return true;
+      },
+      onTimeout: (cause) =>
+        new TestError('LOCATOR_NOT_FOUND', `locator did not become visible with a box to act within: ${describeExpression(expression)}`, {
+          details: locatorDetails(expression, deadline.elapsed()),
+          ...(cause === undefined ? {} : { cause }),
+        }),
+    });
+    // pollReads returns only once `evaluate` answered true, which set `origin`.
+    const at = origin!;
+    await this.dispatchAt({ x: at.x + offset.x, y: at.y + offset.y }, action, deadline);
+  }
+
+  /** The failure of an action that was not sent: its phase was cancelled, or its deadline passed first. */
+  private lateAction(kind: string, target: string): Error & { readonly code: string } {
+    if (!this.signal.aborted) return lateAction(kind, target);
+    return isE2EError(this.signal.reason) ? this.signal.reason : cancelledError();
   }
 
   /** One pointer dispatch within a deadline, its engine error translated to the public taxonomy. */
@@ -562,8 +723,8 @@ const ref = await this.singleOf(await this.resolveOnce(expression, reads, missin
         detail: `${action.kind} at (${Math.round(point.x)}, ${Math.round(point.y)})`,
       });
     if (deadline.expired()) {
-      const failure = lateAction(action.kind, `(${Math.round(point.x)}, ${Math.round(point.y)})`);
-      record('failed', failure.code);
+      const failure = this.lateAction(action.kind, `(${Math.round(point.x)}, ${Math.round(point.y)})`);
+      record(this.signal.aborted ? 'cancelled' : 'failed', failure.code);
       throw failure;
     }
     try {
@@ -626,11 +787,17 @@ const ref = await this.singleOf(await this.resolveOnce(expression, reads, missin
     }
   }
 
-  /** `perform` within a deadline a caller shares across steps, such as the swipes of one scroll. */
+  /**
+   * `perform` within a deadline a caller shares across steps, such as the
+   * swipes of one scroll. `performFailure` reads a failure of the perform
+   * itself, never of the locate before it; `undefined` leaves it to the usual
+   * translation.
+   */
   async performUntil(
     expression: LocatorExpression,
     action: LocatorAction | ActionBuilder,
     deadline: Deadline,
+    performFailure?: (cause: unknown) => (Error & { readonly code: string }) | undefined,
   ): Promise<void> {
     if (typeof action !== 'function') this.checkAction(action);
     const startedAt = timestamp();
@@ -646,8 +813,8 @@ const ref = await this.singleOf(await this.resolveOnce(expression, reads, missin
       const record = (status: StepEvent['status'], code?: string): void =>
         this.recordAction({ node, kind: resolved.kind, startedAt, startedMs, waitedMs, stale, status, code });
       if (deadline.expired()) {
-        const failure = lateAction(resolved.kind, describeExpression(expression));
-        record('failed', failure.code);
+        const failure = this.lateAction(resolved.kind, describeExpression(expression));
+        record(this.signal.aborted ? 'cancelled' : 'failed', failure.code);
         throw failure;
       }
       try {
@@ -662,7 +829,7 @@ const ref = await this.singleOf(await this.resolveOnce(expression, reads, missin
           stale += 1;
           continue;
         }
-        const failure = translateLocatorError(cause, expression);
+        const failure = performFailure?.(cause) ?? translateLocatorError(cause, expression);
         record(this.signal.aborted ? 'cancelled' : 'failed', failure.code);
         throw failure;
       }

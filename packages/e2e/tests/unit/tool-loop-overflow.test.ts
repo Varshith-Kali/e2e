@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { createToolLoopExecutor } from '@e2e-dev/core/lib/agent/tool-loop';
-import { projectTools } from '@e2e-dev/core/lib/agent/default-agent';
+import { createProjectTools } from '@e2e-dev/core/lib/agent/default-agent';
 import { defineTool } from '@e2e-dev/core/lib/agent/tool';
 import { resolveConfig } from '../../src/config/resolve-run.ts';
 import { defineEngine, type EngineHandle } from '@e2e-dev/core/lib/engine/index';
@@ -87,7 +87,7 @@ describe('tool loop context overflow', () => {
       if (turn === 2) throw new Error(OVERFLOW);
       return [{ toolName: 'complete_step', input: { status: 'passed', summary: 'read the rows' } }];
     });
-    const executor = kind === 'assert' ? createToolLoopExecutor({ name: 'custom-loop', tools: context => projectTools(context, { peek }), buildPrompt: async context => (await context.observe()).text }) : undefined;
+    const executor = kind === 'assert' ? createToolLoopExecutor({ name: 'custom-loop', tools: context => createProjectTools(context, { peek }), buildPrompt: async context => (await context.observe()).text }) : undefined;
     const { fixtures, steps } = runtime(bigScreen(), { agents: { default: executor === undefined ? { tools: { peek }, model } : { executor, model } } });
 
     await fixtures.agent[kind]('read the big output');
@@ -103,6 +103,21 @@ describe('tool loop context overflow', () => {
     expect(step.status).toBe('passed');
     // The refused request never answered, so it is not a model call the step paid for.
     expect(step.metrics?.modelCalls).toBe(2);
+  });
+
+  it('sends the wind-down notice once when the turn that carried it is shrunk and sent again', async () => {
+    const model = installFakeLoopModel(({ turn }) => {
+      if (turn === 1) throw new Error(OVERFLOW);
+      return [{ toolName: 'complete_step', input: { status: 'passed', summary: 'read the rows' } }];
+    });
+    const { fixtures } = runtime(bigScreen(), { agents: { default: { model, maxModelCalls: 5 } } });
+
+    await fixtures.agent.act('read the big output');
+
+    expect(loopCalls).toHaveLength(2);
+    expect(loopCalls[0]!.lastPrompt).toContain('Only 5 turns remain');
+    expect(loopCalls[1]!.lastPrompt).toContain('Only 5 turns remain');
+    expect(loopCalls[1]!.userMessages).toBe(loopCalls[0]!.userMessages);
   });
 
   it('shrinks a pixel-mode history, where every screen rides a result with its screenshot, and retries', async () => {

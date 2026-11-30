@@ -15,12 +15,15 @@ import { aiSdk, asSdkLanguageModel, loadAiSdk, type SdkLanguageModel } from '../
 import { MODEL_REQUEST_HEADERS } from '../../internal/client-identity.ts';
 import { packageVersion } from '../../internal/package-version.ts';
 import { AgentError, isAgentError } from '../error.ts';
+import { missingCredentialError, withMissingCredentialNamed } from './missing-credential.ts';
 import { isContextOverflow } from './overflow.ts';
 import { providerHints, type ProviderModelRef } from './provider-hints.ts';
 import { withStallGuard } from './stall.ts';
+import { isToolChoiceViolation } from './tool-choice.ts';
 import {
-  imageTokenUpperBound,
+  inputUpperBound,
   ModelOutputInvalidError,
+  parseValidated,
   tokenUpperBound,
   type ModelAdapter,
   type ModelCall,
@@ -64,19 +67,10 @@ export function createModelAdapter(model: ResolvedModel | undefined, agentName =
     async generate<Value>(call: ModelCall<Value>): Promise<ModelResult<Value>> {
       const ai = await loadAiSdk();
       const { generateText, jsonSchema, Output } = ai;
-      requestModel ??= withStallGuard(ai, languageModel);
+      requestModel ??= withStallGuard(ai, withMissingCredentialNamed(ai, languageModel));
       const hints = providerHints(languageModel as ProviderModelRef);
       const images = call.images ?? [];
-      const inputBound =
-        tokenUpperBound(call.system) +
-        tokenUpperBound(call.prompt) +
-        images.reduce((total, image) => total + imageTokenUpperBound(image), 0);
-      if (inputBound > call.maxInputTokens) {
-        throw new AgentError(
-          'STEP_BUDGET_EXHAUSTED',
-          `model input upper bound ${inputBound} exceeds the agent's maxInputTokens ${call.maxInputTokens}`,
-        );
-      }
+      const inputBound = inputUpperBound(call, call.prompt, images);
       let issue: string | undefined;
       const schema = call.schema;
       // The policy prefix is what every judgment call of a run shares, so it
@@ -104,12 +98,7 @@ export function createModelAdapter(model: ResolvedModel | undefined, agentName =
           const result = await generateText(settings);
           finished = result;
           if (result.finishReason === 'error') throw errorFinish(result);
-          const parsed = parseJsonObject(result.text);
-          const validation = call.validate(parsed);
-          if (!validation.ok) {
-            throw new ModelOutputInvalidError(validation.issue, { rawText: result.text });
-          }
-          return { value: validation.value, usage: readUsage(result, inputBound), reasoning: result.finalStep.reasoningText };
+          return { value: parseValidated(call, result.text), usage: readUsage(result, inputBound), reasoning: result.finalStep.reasoningText };
         }
         const result = await generateText({
           ...settings,
@@ -244,24 +233,6 @@ function errorFinish(result: FinishedCall): AgentError {
 }
 
 /**
- * Parses exactly one JSON object from response text, tolerating a code fence.
- * Model text is never evaluated as code.
- */
-function parseJsonObject(text: string): unknown {
-  const trimmed = text.trim();
-  const fenced = /^```(?:json)?\s*([\s\S]*?)```$/.exec(trimmed);
-  const body = (fenced?.[1] ?? trimmed).trim();
-  try {
-    return JSON.parse(body);
-  } catch (cause) {
-    throw new ModelOutputInvalidError('response text is not a single JSON value', {
-      rawText: text,
-      cause,
-    });
-  }
-}
-
-/**
  * Per-request cost, where the provider reports one in its metadata. The
  * Vercel AI Gateway's `cost` is what it bills; BYOK routes bill the provider
  * key directly and report `cost: "0"`, so fall back to `marketCost`, the
@@ -293,9 +264,9 @@ interface FinishedCall {
 
 /** Whether an AI SDK `NoObjectGeneratedError` or `ToolChoiceViolationError` says the model refused the call. */
 export function isModelRefusal(error: unknown): boolean {
-  const { NoObjectGeneratedError, ToolChoiceViolationError } = aiSdk();
+  const { NoObjectGeneratedError } = aiSdk();
   return (
-    (NoObjectGeneratedError.isInstance(error) || ToolChoiceViolationError.isInstance(error)) &&
+    (NoObjectGeneratedError.isInstance(error) || isToolChoiceViolation(error)) &&
     error.finishReason === 'content-filter'
   );
 }
@@ -357,8 +328,8 @@ function translateModelError(
       { cause },
     );
   }
-  const unserved = unservedModelError(cause);
-  if (unserved !== undefined) return unserved;
+  const named = unservedModelError(cause) ?? missingCredentialError(cause);
+  if (named !== undefined) return named;
   if (APICallError.isInstance(cause)) {
     return new AgentError(
       'MODEL_PROVIDER_FAILED',
@@ -402,7 +373,9 @@ export function failureHint(cause: unknown): string {
  * A rejected credential is named for what it is. The model instance owns its
  * credential, read from the provider package's own variable
  * (`AI_GATEWAY_API_KEY`, `OPENROUTER_API_KEY`, ...) or passed at
- * construction, so the runner can only say that the provider refused it.
+ * construction, so the runner can only say that the provider refused it. A
+ * call with no credential configured never gets here: `missing-credential.ts`
+ * names the unset variable first.
  */
 function credentialHint(failure: Error): string {
   // Gateways raise their own authentication error classes and a raw provider

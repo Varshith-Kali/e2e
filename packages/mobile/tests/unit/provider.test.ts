@@ -5,12 +5,13 @@
  * provider's own recording of an attempt.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { OperationContext, ProviderRecordContext, ProviderRecording, ProviderRecordingResult, ProviderRecordingStopContext } from '@e2e-dev/core/engine';
-import type { DeviceLease, DeviceProvider, DeviceRequest } from '../../src/provider.ts';
+import type { DeviceLease, DeviceProvider, DeviceReleaseContext, DeviceRequest } from '../../src/provider.ts';
+import { installedPackage } from '../../src/lease/package.ts';
 import { boot, harness, poolVariableIn, PROJECT_ROOT, type Harness } from '../helpers/harness.ts';
 import { ignoreTrace, noSecrets } from '../helpers/secrets.ts';
 
@@ -25,6 +26,7 @@ function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T | Promi
 function provider(options: { failSlot?: number; installedApp?: string; failRelease?: boolean } = {}) {
   const acquired: DeviceRequest[] = [];
   const released: DeviceLease[] = [];
+  const releaseContexts: DeviceReleaseContext[] = [];
   const impl: DeviceProvider = {
     name: 'toy-cloud',
     async acquire(request) {
@@ -38,12 +40,13 @@ function provider(options: { failSlot?: number; installedApp?: string; failRelea
         ...(options.installedApp === undefined ? {} : { installedApp: options.installedApp }),
       };
     },
-    async release(lease) {
+    async release(lease, context) {
       released.push(lease);
+      releaseContexts.push(context);
       if (options.failRelease === true) throw new Error('stop failed');
     },
   };
-  return { impl, acquired, released };
+  return { impl, acquired, released, releaseContexts };
 }
 
 const prepareInfo = (env: NodeJS.ProcessEnv, slots: number, log: (line: string) => void = () => undefined) => ({
@@ -75,6 +78,10 @@ describe('device provider', () => {
     );
   });
 
+  it('declares no device to select, so the runner refuses --device before any lease', () => {
+    expect(harness({ device: provider().impl }).engine.selectsDevice).toBeUndefined();
+  });
+
   it('leases one device per slot at prepare, warms each through its own daemon, and hands the bindings to the workers', async () => {
     const cloud = provider();
     const h = harness({ device: cloud.impl });
@@ -89,8 +96,8 @@ describe('device provider', () => {
     ]);
     expect(cloud.acquired[0]!.env).toEqual({ DEVICE_SERVICE_TOKEN: 't' });
     expect(cloud.acquired[0]!.projectRoot).toBe(PROJECT_ROOT);
-    // The agent-device the package pins, so a provider can start a daemon of the same version.
-    expect(cloud.acquired[0]!.agentDeviceVersion).toBe((JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { dependencies: Record<string, string> }).dependencies['agent-device']);
+    // The provider gets the agent-device version actually resolved for this install.
+    expect(cloud.acquired[0]!.agentDeviceVersion).toBe(installedPackage(import.meta.resolve('agent-device')).version);
     expect(lines).toEqual([
       'leasing 2 ios device(s) from toy-cloud',
       'toy-cloud (1 of 2): starting',
@@ -130,9 +137,10 @@ describe('device provider', () => {
     await h.engine.finish!(finishInfo((line) => finished.push(line)));
     expect(cloud.released.map((lease) => lease.id)).toEqual(['lease-0', 'lease-1']);
     expect(finished).toEqual(['toy-cloud: released 2 device(s)']);
-    // Nothing left: a second finish releases nothing.
+    // Nothing left: a second finish releases nothing, and no released lease's daemon is handed out again.
     await h.engine.finish!(finishInfo());
     expect(cloud.released).toHaveLength(2);
+    expect(h.surface.pool.binding({ targetName: 'ios' }, 0, {})).toBeUndefined();
   });
 
   it('releases the provider lease while a retained session close is pending', async () => {
@@ -200,6 +208,7 @@ describe('device provider', () => {
     expect(cloud.released).toEqual([
       { id: 'lease-0', device: 'sim-0', daemon: { baseUrl: 'https://0.example', authToken: 'token-0' } },
     ]);
+    expect(cloud.releaseContexts.map((releaseContext) => releaseContext.timeoutMs)).toEqual([5_000]);
   });
 
   it.each(['missing', 'revoked'] as const)('closes a leased session when reuse permission is %s', async (permission) => {

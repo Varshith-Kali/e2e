@@ -16,7 +16,7 @@ import { abortError, cancelledError } from '@e2e-dev/core/lib/internal/time';
 import { TargetExecutor, type InMemoryAttempts } from '../execute.ts';
 import { encodeResult, type RunError } from '@e2e-dev/core/lib/run/records';
 import type { SessionStore } from '@e2e-dev/core/lib/run/sessions';
-import type { StepHold, StepHoldContext } from '../step-hold.ts';
+import type { HoldReads, StepHold } from '../step-hold.ts';
 import type { HeldTestTools } from './held-test-tools.ts';
 import { countsTowardFailureLimit, disappearedResult } from '../units.ts';
 import type { MainToWorker, RunUnitMessage, WirePair, WorkerToMain } from './protocol.ts';
@@ -27,19 +27,21 @@ export interface ResolvedUnitPairs {
   /** Planned pairs whose test is absent from this worker's view of the file. */
   readonly missing: readonly WirePair[];
   /**
-   * The module registration the resolver imported to resolve the pairs, when
-   * it imported one. Nothing has run in it, so the executor adopts it as the
-   * unit's first realm instead of importing the same file a second time.
+   * The module registration the pairs were resolved against, when there is
+   * one: `reusable`, or the resolver's own import, in which nothing has run.
+   * The executor adopts it as the unit's first realm instead of importing the
+   * file again.
    */
   readonly registration?: ModuleRegistration;
 }
 
 /**
  * Turns a unit's wire pairs into executable pairs. A child-process worker
- * re-imports the file; an in-process worker looks the pairs up in the
- * selection the runner already collected.
+ * imports the file, unless an earlier unit of the file left `reusable`; an
+ * in-process worker looks the pairs up in the selection the runner already
+ * collected.
  */
-export type ResolveUnitPairs = (unit: RunUnitMessage) => Promise<ResolvedUnitPairs>;
+export type ResolveUnitPairs = (unit: RunUnitMessage, reusable: ModuleRegistration | undefined) => Promise<ResolvedUnitPairs>;
 
 export interface TargetWorkerDeps {
   readonly config: ResolvedConfig;
@@ -62,6 +64,8 @@ export interface TargetWorkerDeps {
   readonly inMemory?: InMemoryAttempts | undefined;
   /** Whether steps wait for the runner's `step-release` (`e2e run --step`). Pauses always wait. */
   readonly holdSteps: boolean;
+  /** This worker's copy of the started service values. See `TargetExecutorOptions.services`. */
+  readonly services: Readonly<Record<string, unknown>>;
 }
 
 /** Transport callbacks a target worker needs. */
@@ -73,9 +77,8 @@ export interface TargetWorkerHost {
   finished(): void;
 }
 
-type WorkerHold = {
+type WorkerHold = HoldReads & {
   readonly release: (error: SerializedError | undefined) => void;
-  readonly readScreen: StepHoldContext['readScreen'];
   readonly tools: HeldTestTools;
 };
 
@@ -137,9 +140,10 @@ export class TargetWorker {
         workerSlot: deps.workerSlot,
         env: deps.env,
         isolated: deps.isolated,
+        services: deps.services,
         interruptSignal: this.interruptController.signal,
         hold: {
-          ask: (step, signal, readScreen, tools) => this.holdStep(step, signal, readScreen, tools),
+          ask: (step, signal, reads, tools) => this.holdStep(step, signal, reads, tools),
           steps: deps.holdSteps,
         },
         ...(deps.debug !== undefined ? { debug: deps.debug } : {}),
@@ -273,16 +277,21 @@ export class TargetWorker {
       case 'step-attachment-cancel':
         this.firstHold?.tools.cancel(message.requestId);
         return;
-      case 'screen-request': {
+      case 'screen-request':
+      case 'logs-request': {
         // Handle this right away because the waiting unit is still running.
-        // If its wait has ended, there is no screen to read.
-        const { requestId } = message;
-        const hold = this.holds.get(message.holdId);
-        const screen = hold === undefined ? Promise.resolve(undefined) : hold.readScreen();
+        const { requestId, holdId } = message;
+        const hold = this.holds.get(holdId);
 
-        void screen.then((read) => {
-          this.host.emit({ type: 'screen-reply', requestId, ...(read === undefined ? {} : { screen: read }) });
-        });
+        if (message.type === 'screen-request') {
+          void Promise.resolve(hold?.readScreen()).then((screen) => {
+            this.host.emit({ type: 'screen-reply', requestId, ...(screen === undefined ? {} : { screen }) });
+          });
+        } else {
+          void Promise.resolve(hold?.readLogs()).then((logs) => {
+            this.host.emit({ type: 'logs-reply', requestId, ...(logs === undefined ? {} : { logs }) });
+          });
+        }
         return;
       }
       default:
@@ -294,13 +303,13 @@ export class TargetWorker {
    * Holds one step or pause until the runner releases it, and rejects with
    * the release's error if it has one. A hold that ends first (the step was
    * abandoned, its attempt ended) tells the runner, so its prompt goes away,
-   * and rejects with the signal's reason. The runner can request the screen
-   * through `readScreen` while it's held.
+   * and rejects with the signal's reason. During the hold, the screen is
+   * available through `readScreen` and the app log through `readLogs`.
    */
   private holdStep(
     step: StepHold,
     signal: AbortSignal,
-    readScreen: StepHoldContext['readScreen'],
+    reads: HoldReads,
     tools: HeldTestTools,
   ): Promise<void> {
     const holdId = uuidv7();
@@ -334,7 +343,7 @@ export class TargetWorker {
             reject(new E2EError(error.category, error.code, error.message));
           }
         },
-        readScreen,
+        ...reads,
         tools,
       });
       signal.addEventListener('abort', cancel, { once: true });
@@ -402,7 +411,9 @@ export class TargetWorker {
     // failed results for every pair it never heard about. Reporting the unit
     // done first would clear that bookkeeping and drop those tests silently.
     this.answersFailures = message.answersFailures === true;
-    const { pairs, missing, registration } = await deps.resolvePairs(message);
+    // A setup test owns its realm, so only a file unit runs in an instance an earlier one left.
+    const reusable = message.kind === 'file' ? executor.realms.takeReusable(message.file) : undefined;
+    const { pairs, missing, registration } = await deps.resolvePairs(message, reusable);
     for (const wire of missing) {
       executor.recordDisappeared(
         `test ${wire.test.id} disappeared before execution; registration must be deterministic`,
@@ -420,6 +431,7 @@ export class TargetWorker {
         { file: message.file, absolutePath: message.absolutePath },
         pairs,
         registration,
+        message.split === true,
       );
     }
     this.inFlight = undefined;

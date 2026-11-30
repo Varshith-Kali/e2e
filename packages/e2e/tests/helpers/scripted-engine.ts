@@ -36,7 +36,7 @@ export function createScriptedEngine(script: ScriptedEngineScript): FakeEngineHa
 /**
  * The reference screen: form controls, toggles, a list with nested
  * checkboxes, hidden twins, echoed text, and the nodes that move while an
- * attempt runs (a late arrival, a growing list, a flipping state).
+ * attempt runs (a late arrival, a growing list, a flipping state, a blink).
  */
 export function scene(stage: Stage): ScriptedNode[] {
   const counter: ScriptedNode = { id: 'counter', role: 'status', name: 'Count', text: '0' };
@@ -89,6 +89,23 @@ export function scene(stage: Stage): ScriptedNode[] {
     },
   };
 
+  const banner: ScriptedNode = { id: 'banner', role: 'status', name: 'Banner', text: 'Saved' };
+  // Hidden for 900 ms, then back for good: a read in that window is the only one that sees it gone.
+  const blink: ScriptedNode = {
+    id: 'blink',
+    role: 'button',
+    name: 'Blink',
+    on(action) {
+      if (action.kind !== 'tap') return;
+      stage.after(200, () => {
+        banner.states = { hidden: true };
+      });
+      stage.after(1_100, () => {
+        banner.states = { hidden: false };
+      });
+    },
+  };
+
   const todo = (index: number, text: string, done: boolean): ScriptedNode => ({
     id: `todo-${index}`,
     role: 'listitem',
@@ -108,7 +125,7 @@ export function scene(stage: Stage): ScriptedNode[] {
       attributes: { placeholder: 'you@example.test', autocomplete: 'email' },
       rect: { x: 10, y: 100, width: 200, height: 30 },
     },
-    { id: 'notes', role: 'textbox', name: 'Notes', value: 'line1\n\nline2  ' },
+    { id: 'notes', role: 'textbox', name: 'Notes', value: 'line1\n\nline2  ', states: { readonly: false } },
     {
       id: 'password',
       role: 'textbox',
@@ -198,6 +215,8 @@ export function scene(stage: Stage): ScriptedNode[] {
     { id: 'focus-target', role: 'textbox', name: 'Focus target', value: '' },
     { id: 'city', role: 'textbox', name: 'City', value: '' },
     { id: 'echo', role: 'group', text: 'Echoed', children: [{ id: 'echo-inner', text: 'Echoed' }] },
+    blink,
+    banner,
     reveal,
     advance,
     loadMore,

@@ -1,6 +1,6 @@
 /**
  * A first install, the way a new user meets it: packs the built `e2e`,
- * `@e2e-dev/web`, and `@e2e-dev/mobile`, installs them with a given pnpm
+ * `@e2e-dev/web`, `@e2e-dev/mobile`, and `@e2e-dev/desktop`, installs them with a given pnpm
  * into a fresh project outside this repository, installs again from the
  * lockfile, typechecks a custom mobile tool, emits the declaration of a config
  * that infers its engines, and runs a TypeScript test
@@ -36,7 +36,7 @@ if (pnpmVersion === undefined) {
 }
 
 /** The packages a new user installs: the runner and its engines, and the core both build on. */
-const PACKAGES = ['core', 'e2e', 'web', 'mobile'] as const;
+const PACKAGES = ['core', 'e2e', 'web', 'mobile', 'desktop', 'desktop/npm/darwin-arm64', 'desktop/npm/darwin-x64'] as const;
 
 const root = mkdtempSync(join(tmpdir(), 'e2e-install-smoke-'));
 const tarballs = join(root, 'tarballs');
@@ -69,9 +69,14 @@ try {
     if (packed.status !== 0) throw new Error(`pnpm pack failed in packages/${name}:\n${packed.output}`);
   }
   const files = readdirSync(tarballs);
-  const tarball = (prefix: string): string => `file:${join(tarballs, files.find((file) => file.startsWith(prefix))!)}`;
+  // The version follows the prefix, so `e2e-dev-desktop-` never takes `e2e-dev-desktop-darwin-arm64-`.
+  const tarball = (prefix: string): string => `file:${join(tarballs, files.find((file) => file.startsWith(prefix) && /^[\d.]/.test(file.slice(prefix.length)))!)}`;
   // `e2e` names its exact `@e2e-dev/core`, which the registry has not published yet: the override serves the tarball.
-  workspaceYaml = `overrides:\n  '@e2e-dev/core': ${JSON.stringify(tarball('e2e-dev-core-'))}\n${driverVersion ? `  agent-device: ${JSON.stringify(driverVersion)}\n` : ''}`;
+  // So are the desktop engine's platform packages, which carry no driver when packed off a release. Off the Mac they
+  // match, an install from the registry skips them by `os` and `cpu`; a skipped `file:` override breaks pnpm 11's
+  // frozen reinstall instead (ENOTDIR), so there the override drops them.
+  const platformPackage = (name: string, arch: string): string => (process.platform === 'darwin' && process.arch === arch ? JSON.stringify(tarball(`e2e-dev-${name}-`)) : '"-"');
+  workspaceYaml = `overrides:\n  '@e2e-dev/core': ${JSON.stringify(tarball('e2e-dev-core-'))}\n  '@e2e-dev/desktop-darwin-arm64': ${platformPackage('desktop-darwin-arm64', 'arm64')}\n  '@e2e-dev/desktop-darwin-x64': ${platformPackage('desktop-darwin-x64', 'x64')}\n${driverVersion ? `  agent-device: ${JSON.stringify(driverVersion)}\n` : ''}`;
   writeFileSync(join(project, 'pnpm-workspace.yaml'), workspaceYaml);
   writeFileSync(
     join(project, 'package.json'),
@@ -83,6 +88,7 @@ try {
         e2e: tarball('e2e-0'),
         '@e2e-dev/web': tarball('e2e-dev-web-'),
         '@e2e-dev/mobile': tarball('e2e-dev-mobile-'),
+        '@e2e-dev/desktop': tarball('e2e-dev-desktop-'),
         typescript: mobileManifest.devDependencies['typescript'],
         '@types/node': mobileManifest.devDependencies['@types/node'],
         '@types/json-schema': '7.0.15',
@@ -134,6 +140,7 @@ export async function checkFixture(device: Device) {
   // pnpm links `@e2e-dev/core` only inside the engines' own folders, so a
   // declaration that names a core type has no path this project can import (TS2883).
   writeFileSync(join(project, 'engines.config.ts'), `
+import { desktop } from '@e2e-dev/desktop';
 import { mobile } from '@e2e-dev/mobile';
 import { web } from '@e2e-dev/web';
 import type { E2EConfig } from 'e2e';
@@ -142,6 +149,7 @@ export default {
   targets: [
     { name: 'web', engine: web() },
     { name: 'ios', engine: mobile({ platform: 'ios' }) },
+    { name: 'mac', engine: desktop() },
   ],
 } satisfies E2EConfig;
 `);
@@ -191,11 +199,11 @@ export default {
         name: 'install-smoke-core-only',
         private: true,
         type: 'module',
-        dependencies: { '@e2e-dev/core': tarball('e2e-dev-core-'), '@e2e-dev/web': tarball('e2e-dev-web-'), '@e2e-dev/mobile': tarball('e2e-dev-mobile-') },
+        dependencies: { '@e2e-dev/core': tarball('e2e-dev-core-'), '@e2e-dev/web': tarball('e2e-dev-web-'), '@e2e-dev/mobile': tarball('e2e-dev-mobile-'), '@e2e-dev/desktop': tarball('e2e-dev-desktop-') },
       }),
     );
     writeFileSync(join(coreOnly, 'main-entries.mjs'), `
-for (const [name, factory, options] of [['@e2e-dev/web', 'web', undefined], ['@e2e-dev/mobile', 'mobile', { platform: 'ios' }]]) {
+for (const [name, factory, options] of [['@e2e-dev/web', 'web', undefined], ['@e2e-dev/mobile', 'mobile', { platform: 'ios' }], ['@e2e-dev/desktop', 'desktop', undefined]]) {
   const entry = await import(name);
   entry[factory](options);
   try {

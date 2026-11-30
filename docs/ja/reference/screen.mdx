@@ -85,7 +85,7 @@ Web エンジンは、HTML-AAM と同じように HTML からロールを導き�
 名前も同じルールに従います。
 
 - `<legend>`、`<figcaption>`、`<caption>` は、それぞれ fieldset、figure、table に名前を付けます。そのため、`toHaveAccessibleName` は `getByRole('group', { name })` が一致した名前を読み取ります。
-- accname が内容から名前を得るロール（ボタン、リンク、見出し、タブ、メニュー項目、オプション、チェックボックス、ラジオボタン、スイッチ、セル、行または列の見出し、行、ツリー項目、ツールチップ）は、子孫から名前を得ます。カスタム要素のシャドウツリーも含みます。そのため、`<div role="checkbox">` について `getByRole('checkbox', { name })` と `toHaveAccessibleName(name)` は一致します。独自のロールを持ち、それがテキストや構造ではない子孫（`status` バッジ、ツリー項目の子 `group`、`img`）からは、ラベルまたは `title` だけを加えます。`Inbox <span role="status">3</span>` を含むタブの名前は `Inbox` です。
+- accname が内容から名前を得るロール（ボタン、リンク、見出し、タブ、メニュー項目、オプション、チェックボックス、ラジオボタン、スイッチ、セル、行または列の見出し、行、ツリー項目、ツールチップ）は、子孫から名前を得ます。カスタム要素のシャドウツリーも含みます。そのため、`<div role="checkbox">` について `getByRole('checkbox', { name })` と `toHaveAccessibleName(name)` は一致します。子孫がそれ自身のロールを持ち、それがテキストや構造のロールでない場合（`status` バッジ、ツリー項目の子 `group`、`img`）は、その子孫のラベルまたは `title` だけを名前に加えます。`Inbox <span role="status">3</span>` を含むタブの名前は `Inbox` です。
 - `value` のない `<input type="submit">` または `type="reset"` は、`Submit` または `Reset` と読み取ります。
 
 ##### デバイスのロール
@@ -321,7 +321,7 @@ await screen.tapAt({ x: map.x + 360, y: map.y + 70 });
 | `UNSUPPORTED_CAPABILITY` | エンジンのポインターアクションに `tap` がない場合。 |
 
 <Note>
-`tapAt` はスコープで範囲が変わりません。ロケーターから呼んでも、ビューポート上の座標をタップします。
+`tapAt` はロケーターのスコープの影響を受けません。ロケーターから呼んでも、ビューポート上の座標をタップします。
 </Note>
 
 #### `screen.doubleTapAt`
@@ -348,7 +348,7 @@ await screen.doubleTapAt({ x: 120, y: 240 }, { timeout: 1_000 });
 | `UNSUPPORTED_CAPABILITY` | エンジンのポインターアクションに `doubleTap` がない場合。 |
 
 <Note>
-`doubleTapAt` はスコープで範囲が変わりません。ロケーターから呼んでも、ビューポート上の座標をダブルタップします。
+`doubleTapAt` はロケーターのスコープの影響を受けません。ロケーターから呼んでも、ビューポート上の座標をダブルタップします。
 </Note>
 
 #### `screen.swipe`
@@ -414,7 +414,7 @@ await screen.getByTestId('feed').scrollUntilVisible(row);
 
 - `momentum` の意味は [`screen.swipe`](#screen-swipe) と同じです。1 回の移動を大きくすると速くなりますが、仮想化された一覧などで、対象が表示範囲を通り過ぎて見逃されないようにしてください。
 - `timeout` は独自のデフォルト値を持ち、`config.actionTimeout` ではありません。各スワイプを含め、スクロール全体を制限します。
-- ロケーターから呼ぶと、各ステップでそのノードをスワイプします。そのため、独立したスクロールコンテナのフィードやテーブルも、先にポインターを重ねることなく送れます。
+- ロケーターから呼ぶと、各ステップでそのノードをスワイプします。そのため、それ自体がスクロールコンテナであるフィードやテーブルも、先にポインターを重ねずにスクロールできます。
 - 非表示ではない最初の一致ノードで停止します。デバイスでは、ソフトウェアキーボードに覆われたノードは非表示なので、スクロールを続けます（[モバイルの可視性](/reference/mobile#visibility)）。
 
 | エラー | 発生条件 |
@@ -475,7 +475,7 @@ await screen.debug();
 
 #### `screen.pause`
 
-アプリを開いたまま、再開されるまでテストをこの行で一時停止します。キーとコマンドは[テストを一時停止する](/debugging#pause-a-test)を参照してください。
+アプリを開いたまま、再開されるまでテストをこの行で一時停止します。キーとコマンドは[テストを一時停止する](/debugging#pause-a-test)を参照してください。[MCP でアタッチする](/reference/mcp#attaching-to-a-held-test)には、一時停止の ID を使います。
 
 ```ts
 /**
@@ -497,7 +497,7 @@ await screen.pause();
 - リトライやセットアップテストを含め、すべての試行でテストは一時停止します。
 - `--step` 実行では、`n`、`a`、`e2e run --step rest` の後も、テストは `screen.pause()` で一時停止します。
 - 一時停止の時間はどのタイムアウトにも加算しません。
-- [MCP](/mcp-server) の `open_session {test}` が開くセッション、`@e2e-dev/core` や `openHost` を使うプログラム、`e2e/runner` の `run()` では、テストは一時停止しません。`CI` が設定されている場合、`run()` でも `e2e run` と同様に、テストは `PAUSE_UNAVAILABLE` で失敗します。
+- [MCP](/coding-agents#let-the-agent-use-the-app) の `open_session {test}` が開くセッション、`@e2e-dev/core` や `openHost` を使うプログラム、`e2e/runner` の `run()` では、テストは一時停止しません。`CI` が設定されている場合、`run()` でも `e2e run` と同様に、テストは `PAUSE_UNAVAILABLE` で失敗します。
 - `e2e run --watch` では、一時停止中に `q` を押すか `e2e run --step stop` を実行すると、現在の実行だけがキャンセルされます。
 - ロケーターにはありません。
 
@@ -548,7 +548,7 @@ await screen.pause();
 #### `tap`
 
 ```ts
-/** Taps exactly one matching actionable node; with `position`, taps that point of its box once it is in view, with no other actionability check. */
+/** Taps exactly one matching actionable node, `count` times in a row; with `position`, taps that point of its box once it is in view, with no other actionability check. */
 tap(options?: TapOptions): Promise<void>;
 /** Alias of tap. */
 click(options?: TapOptions): Promise<void>;
@@ -558,17 +558,20 @@ click(options?: TapOptions): Promise<void>;
 await screen.getByRole('button', 'Save').tap({ timeout: 10_000 });
 await screen.getByRole('image', 'Seat map').tap({ position: { x: 120, y: 48 } });
 await row.click({ modifiers: ['Shift'] });
+await screen.getByText('Shipping address').tap({ count: 3 });
 ```
 
 オプションは [`TapOptions`](#types) です。
 
+- `count`: 連続して行うタップの回数です。正の安全な整数（safe integer）で、既定値は 1 です。ブラウザではクリックが 1 回の複数クリックとして届くため、トリプルクリックで段落が選択されます。デバイスでは `doubleTap` と同じ間隔で `count` 回押します。`count: 2` は [`doubleTap()`](#doubletap) と同じアクションです。3 以上には `multiTap` アクションを列挙するエンジンが必要で、ブラウザエンジンとモバイルエンジンはどちらも対応しています。
 - `modifiers`: ブラウザエンジンが指定のキーを押したままにします。
 - `position`: ノードの左上からのオフセットです。境界の内側を CSS ピクセルで指定します。エンジンが `scrollIntoView` に対応していれば、ノードを表示範囲にスクロールします。その後、ノードのボックスを読み、指定の点にポインター操作を送ります。ジェスチャー自体にはノードが紐付かないため、有効か、覆われていないかといった、プラットフォームのほかの操作可能性の検証は行いません。
 
 | エラー | 発生条件 |
 | --- | --- |
-| `INVALID_ARGUMENT` | 未知または重複した修飾キー、あるいは `modifiers` と `position` の併用。 |
+| `INVALID_ARGUMENT` | 未知または重複した修飾キー、`modifiers` と `position` の併用、正の安全な整数でない `count`、あるいは `position` と併用した 1 より大きい `count`。 |
 | `UNSUPPORTED_CAPABILITY` | モバイルエンジンなど、`tapModifiers` を宣言していないエンジンで `modifiers` を指定した場合。操作前にスローします。 |
+| `UNSUPPORTED_CAPABILITY` | `multiTap` アクションのないエンジンで 3 以上の `count` を指定した場合、またはエンジンの上限（モバイルエンジンでは 200）を超える `count` を指定した場合。操作前にスローします。 |
 | `UNSUPPORTED_CAPABILITY` | `tap` ポインターアクションのないエンジンで `position` を指定した場合。 |
 | `ACTION_FAILED` | ブラウザエンジンが表示範囲に入れられないノードで `position` を指定した場合。スクロール処理は可視になるまで待ちます。ほかのエンジンでは、それぞれが報告するエラーになります。 |
 | `LOCATOR_NOT_FOUND` | `position` の対象ノードは解決できても、タイムアウト内に可視のボックスが得られなかった場合。 |
@@ -632,7 +635,7 @@ await screen.getByLabel('Password').fill(credentials.user('member').password);
 `Secret` は呼び出し直前にホスト側で解決し、ログ、レポート、モデルには一切送りません。
 
 <Note>
-`fill` は値を直接設定し、キーイベントは発生させません。`keydown` や `keyup` に紐付いたオートコンプリート、逐次検索欄、入力マスク付きフィールドは反応しません。それらには [`pressSequentially`](#presssequentially) を使ってください。
+`fill` は値を直接設定し、キーイベントは発生させません。`keydown` や `keyup` で動くオートコンプリート、入力に合わせて検索するボックス、入力マスク付きのフィールドは、`fill` に反応しません。それらには [`pressSequentially`](#presssequentially) を使ってください。
 </Note>
 
 #### `pressSequentially`
@@ -654,7 +657,7 @@ await screen.getByLabel('City').pressSequentially('War', { delay: 50 });
 
 - `delay` は文字間の待ち時間をミリ秒で指定します。各文字を別々のキーボード呼び出しで送ります。省略すると、テキスト全体を 1 回で送ります。
 - フォーカス、待機、キー入力は、1 つのアクションの期限を共有します。期限に達したら待機を打ち切り、それ以降は文字を送りません。
-- [キーボードの契約](/reference/engine#engine)に依存します。`type` は人が入力するのと同じようにテキストを送る必要があり、プラットフォームにキーイベントがある場合はアプリに届きます。
+- [キーボードの契約](/reference/engine#engine)に依存します。`type` は、人が入力するのと同じようにテキストを送る必要があります。そうすることで、キーイベントのあるプラットフォームでは、キーイベントもアプリに届きます。
 - `fill` と同じく、ステップにはテキストではなくロケーターを記録します。
 
 | エラー | 発生条件 |
@@ -777,12 +780,15 @@ await screen.getByRole('button', 'Account').hover();
 #### `setInputFiles`
 
 ```ts
-/** Sets the files of exactly one file input, or of a control that opens a file chooser; paths resolve from the project root, and an empty array clears the input. */
-setInputFiles(paths: string | readonly string[], options?: ActionOptions): Promise<void>;
+/** Sets the files of exactly one file input, or of a control that opens a file chooser; paths resolve from the project root, payloads supply bytes in memory, and an empty array clears the input. */
+setInputFiles(files: string | readonly string[] | FilePayload | readonly FilePayload[], options?: ActionOptions): Promise<void>;
 ```
 
 ```ts
 await screen.getByLabel('Receipt').setInputFiles('fixtures/receipt.pdf');
+await screen.getByLabel('Receipt').setInputFiles({
+  name: 'receipt.txt', mimeType: 'text/plain', buffer: Buffer.from('Receipt total: 12.00'),
+});
 await screen.getByLabel('Receipt').setInputFiles([]);
 ```
 
@@ -1264,6 +1270,14 @@ export interface TapOptions extends ClickOptions {
    * a box, which needs the engine's `tap` pointer action.
    */
   position?: Point;
+  /**
+   * How many taps in a row, a positive safe integer, default 1. `2` is the
+   * same as `doubleTap()`; 3 or more needs an engine that declares the
+   * `multiTap` action, `UNSUPPORTED_CAPABILITY` otherwise. A count above the
+   * engine's own limit (200 on the mobile engine) is also
+   * `UNSUPPORTED_CAPABILITY`. A count above 1 is not combined with `position`.
+   */
+  count?: number;
 }
 
 /** One option of a select: its label (a bare string too), its `value` attribute, or its zero-based index. */

@@ -6,7 +6,7 @@ description: "@e2e-dev/e2b の e2b() と e2bBrowsers() プロバイダーを使�
 
 `@e2e-dev/e2b` は [E2B](https://e2b.dev) サンドボックスでターゲットを実行します。
 [デバイスプロバイダー](/mobile#hosted-devices)の `e2b()` は Android 16 を、
-`@e2e-dev/e2b/web` の[ブラウザプロバイダー](/browser#hosted-browsers) `e2bBrowsers()` は Chromium を実行します。
+`@e2e-dev/e2b/web` の[ブラウザプロバイダー](/reference/web) `e2bBrowsers()` は Chromium を実行します。
 テストを書き換える必要はありません。
 
 ## 認証
@@ -18,7 +18,7 @@ description: "@e2e-dev/e2b の e2b() と e2bBrowsers() プロバイダーを使�
 
 ## Android ターゲットを実行する
 
-各ワーカーには専用の Android サンドボックスが割り当てられ、約 15〜45 秒で `.apk` の準備が整います。
+各ワーカーには専用の Android サンドボックスが割り当てられます。約 15〜45 秒で、`.apk` をインストールした状態のサンドボックスが使えるようになります。
 プロバイダーは `device.installApp()` と同様に agent-device 経由で `.apk` をインストールし、
 実行終了時にサンドボックスを削除します。
 
@@ -67,7 +67,7 @@ export default {
 
 各ワーカーには専用の Chromium サンドボックスが割り当てられ、ローカル実行と同様に、各試行はその中の新しいブラウザコンテキストを使います。
 `scope: 'attempt'` の場合は、代わりに各試行に新しいサンドボックスが割り当てられます
-（[このスコープの制限](/browser#pick-a-lease-scope)）。
+（[このスコープの制限](/reference/web)）。
 
 Web エンジンとともに連携パッケージをインストールします。
 
@@ -119,7 +119,7 @@ export default {
 } satisfies E2EConfig;
 ```
 
-ブラウザは E2B のクラウドで動作するため、`app.url` は `localhost` だけでなく、インターネットからアクセスできる必要があります。
+ブラウザは E2B のクラウドで動作するため、`app.url` はインターネットからアクセスできる必要があります。`localhost` からしかアクセスできない URL は使えません。
 
 ## Android のオプション
 
@@ -140,8 +140,8 @@ export default {
 
 ## サンドボックスを非公開に保つ仕組み
 
-サンドボックスは公開トラフィックを拒否します。プロバイダーは、E2B のアクセストークンを付加する
-`127.0.0.1` 上のトンネルを通して各サンドボックスにアクセスします。
+サンドボックスは公開トラフィックを拒否します。プロバイダーは `127.0.0.1` 上のトンネルを通して各サンドボックスにアクセスします。
+このトンネルが E2B のアクセストークンを付加します。
 ローカルの Chromium と同様に、実行がリースを保持している間は、マシン上のどのプログラムもそのトンネルを利用できます。
 
 ## 制限
@@ -161,7 +161,7 @@ export default {
   <Card title="ホスト型デバイス" icon="mobile" href="/mobile#hosted-devices">
     デバイスプロバイダーのリースの仕組みを説明します。
   </Card>
-  <Card title="ホスト型ブラウザ" icon="globe" href="/browser#hosted-browsers">
+  <Card title="ホスト型ブラウザ" icon="globe" href="/reference/web">
     ブラウザプロバイダーのリースの仕組みを説明します。
   </Card>
 </CardGroup>

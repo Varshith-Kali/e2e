@@ -13,7 +13,6 @@ import { fixtureNames } from '../collect/fixture-names.ts';
 import type { ModuleRegistration, RegisteredTest, TestBody } from '../collect/registry.ts';
 import { selectTargets } from '../collect/select.ts';
 import { discoverConfig, loadConfigModule, missingConfigError } from '../config/load.ts';
-import { missingModelError, resolveAgentConfig } from '@e2e-dev/core/lib/config/agent';
 import { type ResolvedConfig, type ResolvedCredential, type ResolvedTarget } from '@e2e-dev/core/lib/config/resolve';
 import { resolveConfig } from '../config/resolve-run.ts';
 import { launchesPinnedApp } from '@e2e-dev/core/lib/config/targets';
@@ -23,13 +22,14 @@ import { validateChangedSince } from '../run/changes.ts';
 import type { RunEventSink } from '../run/events.ts';
 import type { RunnerOutput } from '../run/process-output.ts';
 import { run, type RunOutcome } from '../run/runner.ts';
-import { registerStaticSecrets, staticSecretLedger } from '@e2e-dev/core/lib/run/secrecy';
-import type { AgentConfig, RecordingMode } from '@e2e-dev/core/lib/types';
+import { registerStaticSecrets, staticOutputLedger, staticSecretLedger } from '@e2e-dev/core/lib/run/secrecy';
+import type { RecordingMode } from '@e2e-dev/core/lib/types';
 import type { BuiltinReporter, E2EConfig } from '../run-types.ts';
 import { createExploreBody } from './body.ts';
 import { STEP_BOUNDS, TIMEOUT_BOUNDS } from './bounds.ts';
 import { changeContext, readExploreChange, type ChangeBrief, type ExploreChange } from './change.ts';
-import { explorerAgent, withFindingTool } from './executor.ts';
+import { readPullRequest } from './pull-request.ts';
+import { resolveExplorer } from './executor.ts';
 import { signedInContext, type PlanAccount } from './plan.ts';
 import { ExploreState } from './state.ts';
 
@@ -37,8 +37,6 @@ const DEFAULT_GOAL = 'Explore the app and find bugs';
 /** The goal with `--changed-since` and none given: the change is the scope. */
 const DEFAULT_CHANGE_GOAL = 'Explore what this change affects and find bugs in it';
 const MAX_GOAL_CHARS = 2_000;
-/** Each step's action and model-call budget when the config sets none: a charter is longer than a scripted step. */
-const DEFAULT_STEP_BUDGET = 40;
 /** One charter's own deadline; the run's remaining time caps it. */
 const STEP_TIMEOUT_MS = 240_000;
 /** Added to the test timeout so the body's own clock ends the exploration before the attempt's does. */
@@ -148,7 +146,7 @@ export async function explore(options: ExploreOptions = {}): Promise<ExploreOutc
     ? loadConfig()
     : options.processOutput.withholdDuring(loadConfig));
   const target = pickTarget(resolved.targets, options.target, notice);
-  const change = await exploreChange(options.changedSince, projectRoot, resolved.allSecrets, options.interruptSignal, notice);
+  const change = await exploreChange(options.changedSince, projectRoot, env, resolved.allSecrets, options.interruptSignal, notice);
   const goal = givenGoal ?? (change === undefined ? DEFAULT_GOAL : DEFAULT_CHANGE_GOAL);
   const accounts = credentialAccounts(resolved.credentials);
   // An exploration runs as exactly one agent: the one named, else `default`.
@@ -156,18 +154,11 @@ export async function explore(options: ExploreOptions = {}): Promise<ExploreOutc
   if (agentName !== 'default') notice(`exploring with agent "${agentName}"`);
 
   const state = new ExploreState(redactGoal(goal, resolved.allSecrets), budgets, { change: change?.report });
-  const explorer = explorerAgent({ state, agentName, entry: raw.agents?.[agentName], resolved: resolved.agent, notice });
-  const resolvedExplorer = resolveAgentConfig(exploreAgentConfig(explorer), `agents.${agentName}`);
-  // Every exploration step calls the model, a custom executor's included,
-  // since the built-in agent replaces it: no model is a failure before
-  // anything starts, not a run-level one once the first step asks.
-  if (resolvedExplorer.model === undefined) {
-    throw missingModelError(agentName, 'explore runs the built-in agent, which requires a model');
-  }
+  const explorer = resolveExplorer({ state, agentName, entry: raw.agents?.[agentName], resolved: resolved.agent, notice });
   // The explorer replaces the agent for the exploration alone: a setup test
   // `--session` pulls in runs as the project's own agents, with its cache and
   // retries. The exploration pins no retries and runs with the cache off.
-  const explorerAgents = new Map(resolved.agents).set(agentName, withFindingTool(resolvedExplorer, state));
+  const explorerAgents = new Map(resolved.agents).set(agentName, explorer);
   // The exploration is bounded by its own `--timeout`, not `maxDuration`.
   const { maxDuration: _maxDuration, ...runConfig } = raw;
   const outcome = await run({
@@ -215,20 +206,24 @@ async function loadRawConfig(options: ExploreOptions, cwd: string): Promise<{ ra
 
 /**
  * The change `changedSince` names, read before anything starts, so a ref git
- * cannot measure from fails as a bad flag does. Every text git gives is
+ * cannot measure from fails as a bad flag does, with the pull request the CI
+ * job in `env` runs for. Every text git and the pull request give is
  * redacted of the config's static secrets, fragments included, before the
  * brief cuts it. No change since the base is a notice; the brief says so.
  */
 async function exploreChange(
   changedSince: string | undefined,
   projectRoot: string,
+  env: NodeJS.ProcessEnv,
   secrets: ResolvedConfig['allSecrets'],
   signal: AbortSignal | undefined,
   notice: (message: string) => void,
 ): Promise<ExploreChange | undefined> {
   if (changedSince === undefined) return undefined;
-  const { redactFragments } = staticSecretLedger(secrets);
-  const change = await readExploreChange({ cwd: projectRoot, changedSince, signal: signal ?? new AbortController().signal, redact: redactFragments });
+  const { redactFragments } = staticOutputLedger(secrets);
+  const interrupt = signal ?? new AbortController().signal;
+  const pullRequest = await readPullRequest(env, interrupt);
+  const change = await readExploreChange({ cwd: projectRoot, changedSince, signal: interrupt, redact: redactFragments, pullRequest });
   if (change.report.files === 0) notice(`no files changed since ${changedSince}`);
   return change;
 }
@@ -288,18 +283,6 @@ function pickTarget(targets: readonly ResolvedTarget[], requested: string | unde
     notice(`exploring target "${chosen.name}"; pass --target to explore another`);
   }
   return chosen;
-}
-
-/**
- * The explorer's agents entry with per-step budgets that default higher than
- * a scripted step's, a charter being longer.
- */
-function exploreAgentConfig(explorer: AgentConfig): AgentConfig {
-  return {
-    ...explorer,
-    maxSteps: explorer.maxSteps ?? DEFAULT_STEP_BUDGET,
-    maxModelCalls: explorer.maxModelCalls ?? DEFAULT_STEP_BUDGET,
-  };
 }
 
 /**

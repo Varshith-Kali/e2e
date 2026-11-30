@@ -31,16 +31,23 @@ test.describe('device fixture', () => {
     await expect(scheme).toHaveText('scheme: light');
   });
 
-  test('setOrientation rotates the window the app measures', async ({ device, screen }) => {
+  test('setOrientation rotates the window and viewport dimensions', async ({ device, screen }) => {
     const orientation = screen.getByTestId('orientation');
     await expect(orientation).toHaveText('orientation: portrait');
+    const portrait = await device.viewport();
+    expect(Number.isFinite(portrait.width)).toBe(true);
+    expect(Number.isFinite(portrait.height)).toBe(true);
+    expect(portrait.width).toBeGreaterThan(0);
+    expect(portrait.height).toBeGreaterThan(portrait.width);
     try {
       await device.setOrientation('landscape-left');
       await expect(orientation).toHaveText('orientation: landscape');
+      expect(await device.viewport()).toEqual({ width: portrait.height, height: portrait.width });
     } finally {
       await device.setOrientation('portrait');
     }
     await expect(orientation).toHaveText('orientation: portrait');
+    expect(await device.viewport()).toEqual(portrait);
   });
 
   // Android 14 and later ship no shell command for the clipboard service, so
@@ -258,5 +265,24 @@ test.describe('device fixture', () => {
     } finally {
       await device.enrollBiometrics('faceid', false);
     }
+  });
+
+  // A volume press brings up Android's volume panel over the app, and the
+  // tree reads its sliders. The second press lowers the level again (one step
+  // below where it started if it started at the top); no test reads it. The
+  // panel hides itself a few seconds later, before the next test taps.
+  test('pressButton shows the volume panel on Android', { platforms: ['android'] }, async ({ device, screen }) => {
+    const media = screen.getByRole('slider', { name: 'Media' });
+    await device.pressButton('volume-up');
+    await expect(media).toBeVisible();
+    await device.pressButton('volume-down');
+    await expect(media).toBeHidden({ timeout: 10_000 });
+  });
+
+  // XCUIDevice has no volume press on a simulator, so agent-device refuses
+  // before it sends anything.
+  test('pressButton is refused on an iOS simulator', { platforms: ['ios'] }, async ({ device }) => {
+    const refused = await device.pressButton('volume-up').then(() => undefined, (error: unknown) => error);
+    expect(refused).toHaveProperty('code', 'UNSUPPORTED_CAPABILITY');
   });
 });

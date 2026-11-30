@@ -10,12 +10,13 @@
 
 import path from 'node:path';
 import { modelLabel } from '@e2e-dev/core/lib/config/agent';
+import { collapseText } from '@e2e-dev/core/lib/internal/text';
 import { isLoopbackHost } from '@e2e-dev/core/lib/internal/urls';
 import type { AppLogSource } from '@e2e-dev/core/lib/engine/index';
 import type { AppLogRecord, StepCacheInfo, StepCacheRecord, StepEvent, StepTurn } from '@e2e-dev/core/lib/run/steps';
 import type { Report1Document, ReportError, ReportResult, ReportSource, ReportStep } from './build.ts';
 import { cell, code, formatDuration, link, MAX_CELL_CHARS, MAX_ID_CHARS, MAX_LABEL_CHARS, MAX_PATH_CHARS, MAX_TITLE_CHARS, plural } from './markdown-text.ts';
-import { repeatSuffix, STATUS_WORD, withActor } from './format.ts';
+import { ellipsize, repeatSuffix, STATUS_WORD, withActor } from './format.ts';
 import type { AttemptView, Outcome } from './outcome.ts';
 
 type ReportArtifact = ReportResult['attempts'][number]['artifacts'][number];
@@ -77,13 +78,29 @@ export function detailLines(error: ReportError | undefined): string[] {
 }
 
 /**
- * A step's label as the reader should see it: an agent step's is a sentence
- * the author wrote, quoted; any other step's is the locator or value it was
- * called with, which reads as code.
+ * A step's label as the reader should see it: an agent step's and a
+ * `test.step`'s is a sentence the author wrote, quoted; any other step's is
+ * the locator or value it was called with, which reads as code.
  */
 export function stepLabel(step: ReportStep, max = MAX_LABEL_CHARS): string {
   if (step.label === '') return '';
-  return step.kind === 'agent' ? `"${cell(step.label, max)}"` : code(step.label, max);
+  return hasAuthoredLabel(step) ? `"${cell(step.label, max)}"` : code(step.label, max);
+}
+
+/** Whether the step's label is a sentence the author wrote, not the arguments of a call. */
+export function hasAuthoredLabel(step: Pick<ReportStep, 'kind'>): boolean {
+  return step.kind === 'agent' || step.kind === 'step';
+}
+
+/**
+ * The mark a line of a numbered step list opens with: one `↳` per
+ * `test.step` the step ran inside, and nothing outside any. The numbers stay
+ * flat. A step follows the one it ran in, so one pass counts them.
+ */
+export function nestingMarks(steps: readonly { readonly index: number; readonly parent?: number | undefined }[]): (step: { readonly index: number }) => string {
+  const depths = new Map<number, number>();
+  for (const step of steps) depths.set(step.index, step.parent === undefined ? 0 : (depths.get(step.parent) ?? 0) + 1);
+  return (step) => '↳ '.repeat(depths.get(step.index) ?? 0);
 }
 
 /**
@@ -298,7 +315,7 @@ const CACHE_REASON_TEXT: Readonly<Record<NonNullable<StepCacheInfo['reason']>, s
   'wrong-context': 'the recording started on another screen',
   gap: 'the recording reached an action it cannot replay',
   'target-not-found': 'a recorded target is not on the screen',
-  'target-ambiguous': 'a recorded target matches several nodes',
+  'target-ambiguous': 'a recorded target cannot be told from its look-alikes',
   'viewport-changed': 'the viewport changed size',
   'action-failed': 'a recorded action failed',
   'action-uncertain': 'a recorded action may or may not have landed',
@@ -348,10 +365,11 @@ function importantThenLatest(items: readonly PageItem[], max: number): { readonl
   return { shown, left: ordered.length - shown.length };
 }
 
-/** One app log line as a page shows it: `✗ network error: \`GET /api 500\``. */
-function appLogLine(entry: AppLogRecord): string {
+/** One app log line with a source and level, in Markdown or plain text. */
+function appLogLine(entry: AppLogRecord, format: 'markdown' | 'text' = 'markdown'): string {
   const glyph = entry.level === 'error' ? '✗' : entry.level === 'warning' ? '⚠' : 'ℹ';
-  const text = code(shortenLoopback(entry.text), MAX_DETAIL_CHARS);
+  const detail = shortenLoopback(entry.text);
+  const text = format === 'markdown' ? code(detail, MAX_DETAIL_CHARS) : ellipsize(collapseText(detail), MAX_DETAIL_CHARS);
   const source = APP_SOURCE_TEXT[entry.source];
   return entry.level === 'info' ? `${glyph} ${source}: ${text}` : `${glyph} ${source} ${entry.level}: ${text}`;
 }
@@ -388,13 +406,24 @@ const MAX_APP_LOG_LINES = 50;
  * counts what was left out.
  */
 function appLogLines(steps: readonly ReportStep[], appLog: readonly AppLogRecord[]): string[] {
-  const numbers = new Map(steps.map((step, position) => [step.index, position + 1]));
-  const items = appLog.map((entry) => {
-    const number = entry.step === undefined ? undefined : numbers.get(entry.step);
-    return { at: entry.at, important: entry.level !== 'info', line: `${number === undefined ? 'before step 1' : `step ${number}`} · ${appLogLine(entry)}` };
-  });
+  const items = numberedAppLogLines(steps, appLog);
   const { shown, left } = importantThenLatest(items, MAX_APP_LOG_LINES);
   return [...(left === 0 ? [] : [`${left} ${left === 1 ? 'line' : 'lines'} left out`]), ...shown.map((item) => item.line)];
+}
+
+/** Formats app log lines with the position of their step in the attempt's step list. */
+export function numberedAppLogLines(
+  steps: readonly Pick<ReportStep, 'index'>[],
+  appLog: readonly AppLogRecord[],
+  format: 'markdown' | 'text' = 'markdown',
+): PageItem[] {
+  const numbers = new Map(steps.map((step, position) => [step.index, position + 1]));
+
+  return appLog.map((entry) => {
+    const number = entry.step === undefined ? undefined : numbers.get(entry.step);
+    const prefix = number === undefined ? 'before step 1' : `step ${number}`;
+    return { at: entry.at, important: entry.level !== 'info', line: `${prefix} · ${appLogLine(entry, format)}` };
+  });
 }
 
 function cacheLine(cache: StepCacheRecord, cacheDir: string | undefined): string {
@@ -568,6 +597,7 @@ export function renderTracePage(report: Report1Document, result: ReportResult, f
   if (told.steps.length > 0) {
     const videos = timedVideos(told);
     lines.push('## Steps', '');
+    const nesting = nestingMarks(told.steps);
     told.steps.forEach((step, index) => {
       const own = step.source.file === 'unknown' ? '' : ` — ${code(`${step.source.file}:${step.source.line}`, MAX_PATH_CHARS)}`;
       const calls = step.metrics === undefined || step.metrics.modelCalls === 0 ? '' : `, ${plural(step.metrics.modelCalls, 'model call')}`;
@@ -576,7 +606,7 @@ export function renderTracePage(report: Report1Document, result: ReportResult, f
       const hook = step.phase === undefined ? '' : ` in ${step.phase}`;
       const label = stepLabel(step, MAX_CELL_CHARS);
       const call = withActor(step.actor === undefined ? undefined : cell(step.actor, MAX_ID_CHARS), code(step.api, MAX_ID_CHARS));
-      lines.push(`${index + 1}. ${STEP_GLYPH[step.status]} ${call}${label === '' ? '' : ` ${label}`} (${formatDuration(step.durationMs)}${calls}${offset}${hook})${failed}${own}`);
+      lines.push(`${index + 1}. ${STEP_GLYPH[step.status]} ${nesting(step)}${call}${label === '' ? '' : ` ${label}`} (${formatDuration(step.durationMs)}${calls}${offset}${hook})${failed}${own}`);
       if (step.status !== 'passed' && step.explanation !== undefined && step.explanation.trim() !== '') {
         lines.push(`   > ${cell(step.explanation, MAX_DETAIL_CHARS)}`);
       }
@@ -650,6 +680,16 @@ export function renderTracePage(report: Report1Document, result: ReportResult, f
   if (evidence.length > 0) {
     lines.push('## Evidence', '');
     for (const artifact of evidence) lines.push(`- ${artifactPath(artifact, options, artifact.id === failure?.screen ? 'screen' : artifact.kind)}`);
+    lines.push('');
+  }
+
+  const setupAttempts = result.kind === 'setup' ? result.attempts.filter((attempt) => attempt.shard !== undefined) : [];
+  if (setupAttempts.length > 1) {
+    lines.push('## Shard executions', '');
+    for (const attempt of setupAttempts) {
+      lines.push(`- Shard ${attempt.shard}, attempt ${attempt.index + 1} · ${STATUS_WORD[attempt.status]}`);
+      for (const artifact of attempt.artifacts) lines.push(`  - ${artifactPath(artifact, options)}`);
+    }
     lines.push('');
   }
 

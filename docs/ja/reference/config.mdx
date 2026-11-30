@@ -239,7 +239,7 @@ targets: [
 | [`video`](#video) | `RecordingMode` | 設定の `video` |
 
 - `{ engine: web(), app: { url } }` だけで完全なターゲットになります。
-- テストの `requires` が、そのターゲットにない機能を指定していれば、そのターゲットではスキップします。選択したテストが依存する `test.setup` は、そのターゲットで実行可能でなければならず、そうでなければ選択は `COLLECTION_ERROR` で失敗します。
+- テストの `platforms` にそのターゲットのプラットフォームが含まれていなければ、そのターゲットではスキップします。選択したテストが依存する `test.setup` は、そのターゲットで実行可能でなければならず、そうでなければ選択は `COLLECTION_ERROR` で失敗します。
 
 完全な宣言は [`Target`](#target) を参照してください。
 
@@ -311,8 +311,8 @@ targets: [
 | [`linkBase`](#linkbase) | `string` | - |
 | [`identity`](#identity) | `string` | アプリから導出 |
 | [`environment`](#environment) | `'test' \| 'staging' \| 'production'` | `'test'` または `'production'` |
-| [`launchArguments`](#launcharguments) | `string[]` | - |
-| [`permissions`](#permissions) | `Record<string, AppPermissionState>` | - |
+| [`launchArguments`](#launcharguments) | `string[] \| Record<string, LaunchArgumentValue>` | - |
+| [`permissions`](#permissions) | `Record<string, AppPermissionState> \| 'all'` | - |
 | [`command`](#command) | `CommandConfig` | - |
 | [`readyUrl`](#readyurl) | `string` | `url` |
 
@@ -417,6 +417,15 @@ environment: 'staging', // default: 'test' for a local host or no URL, else 'pro
 launchArguments: ['-e2e', 'YES'],
 ```
 
+```ts
+launchArguments: { AppleLanguages: ['fr'], AppleLocale: 'fr_FR', e2e: true },
+```
+
+```ts
+type LaunchArgumentValue = string | number | boolean | readonly string[];
+type LaunchArguments = readonly string[] | Readonly<Record<string, LaunchArgumentValue | undefined>>;
+```
+
 ビルドモードを選ぶ引数は、アプリの内容を変えます。モードごとに独自の `identity` を指定してください。
 
 #### `permissions`
@@ -427,10 +436,10 @@ launchArguments: ['-e2e', 'YES'],
 permissions: { camera: 'grant' },
 ```
 
-各値は `'grant'`、`'deny'`、`'reset'` のいずれかです。
+各値は `'grant'`、`'deny'`、`'reset'` のいずれかです。`permissions: 'all'` は、ターゲットのエンジンが付与できるすべての権限を付与します。
 
 - `mobile()` ターゲットは、新規起動のたびに各権限を設定します。[権限](/reference/mobile#engine)を参照してください。
-- `web()` ターゲットが受け付けるのは `'grant'` だけで、試行中の全ページに、オリジンを問わず付与します。ヘッドレス Chromium は、指定していない権限を拒否します。[ブラウザの権限を付与する](/web#granting-browser-permissions)を参照してください。
+- `web()` ターゲットが受け付けるのは `'grant'` だけで、試行中の全ページに、オリジンを問わず付与します。ヘッドレス Chromium は、指定していない権限を拒否します。[ブラウザの権限を付与する](/web#granting-browser-permissions)を参照してください。`'all'` は、下の表にあるそのブラウザの名前をすべて付与します。
 
 | ブラウザ | 名前 |
 | --- | --- |
@@ -722,7 +731,7 @@ video: 'retain-on-failure', // default: 'off'
 | --- | --- |
 | ブラウザエンジン、Playwright スクリーンキャスト | `video/video.webm`。試行で表示したページごとに 1 セグメントで、2 つ目以降は `video/video-part<n>.webm` です。[`web({ screencast })`](/reference/web#options) でフレームのサイズと画質を設定します |
 | モバイルエンジン、agent-device | `video/video.mp4` |
-| プロバイダー自身の録画（[`BrowserProvider.record`](/browser#recording-on-the-provider)、[`DeviceProvider.record`](/mobile#hosted-devices)） | プロバイダーが書いたファイルを `video/<file>` として保存します。Kernel は `video/replay.mp4` です。またはサービス側が保持する録画へのリンクで、`path` の代わりに `url` を記録します。ランナーはダウンロードしません |
+| プロバイダー自身の録画（[`BrowserProvider.record`](/reference/web)、[`DeviceProvider.record`](/mobile#hosted-devices)） | プロバイダーが書いたファイルを `video/<file>` として保存します。Kernel は `video/replay.mp4` です。またはサービス側が保持する録画へのリンクで、`path` の代わりに `url` を記録します。ランナーはダウンロードしません |
 
 - 各セグメントには `startedAt` があり、`step.startedAt - artifact.startedAt` がそのセグメント内のステップの開始位置になります。
 - 録画は何もマスキングせず、`redaction: 'incomplete'` として記録します。
@@ -1060,7 +1069,7 @@ await screen.getByLabel('API key').fill(secrets.get('apiKey'));
 
 #### エンジンオプション内のシークレット
 
-実行がまだ存在しない `e2e.config.ts` の評価中、`secrets.get(name)` は名前による参照を返し、エンジンオプションが保持できます。
+実行が始まる前の `e2e.config.ts` の評価中は、`secrets.get(name)` は名前による参照を返します。エンジンオプションはこの参照を保持できます。
 
 ```ts
 engine: web({ basicAuth: { username, password: secrets.get('previewPassword') } }),
@@ -1187,7 +1196,7 @@ cache: { strict: true }, // default: false
 | `retries` | `0` | `1` |
 | `workers` | `max(1, floor(availableParallelism() / 2))` | `1` |
 | `cache` | `read-write` | 未設定なら `read-only` |
-| `test.only` | 許可 | `ONLY_IN_CI`、終了コード 2 |
+| `test.only`、`describe.only` | 許可 | `ONLY_IN_CI`、終了コード 2 |
 | `command.reuseExisting` | 適用 | 通知して無視 |
 
 ## 読み込み
@@ -1236,7 +1245,7 @@ export default {
 ```
 
 - 設定の名前を `e2e.config.js` または `e2e.config.mjs` にします（[設定ファイルの検索](#finding-the-config-file)）。
-- ES モジュールで書いてください。`package.json` に `"type": "module"` を設定するか、ファイル名を `.mjs` にします。どちらもないと、Node.js は読み込むたびに ESM として再解析した警告を出します。
+- ES モジュールで書いてください。`package.json` に `"type": "module"` を設定するか、ファイル名を `.mjs` にします。どちらもないと、Node.js は読み込むたびに、ファイルを ESM として再解析したという警告を出します。
 - [`tests`](#tests) を設定してください。デフォルトは `*.e2e.ts` だけを選びます。`.mjs` のテストには `'tests/**/*.e2e.mjs'` を使います。スイートの移行中に両方を実行するには、`'tests/**/*.e2e.ts'` も列挙してください。
 - `@type` コメントは `satisfies E2EConfig` と同じ役割を果たし、エディターがキーを補完してドキュメントを表示します。テストのフィクスチャは `test` のインポートから型を得るため、注釈は不要です。
 - ランナーは型チェックしません。エディターでエラーを表示するには、ファイルに `// @ts-check`、または `jsconfig.json` に `"checkJs": true` を追加します。

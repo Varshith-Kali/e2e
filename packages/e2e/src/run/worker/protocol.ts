@@ -19,6 +19,7 @@ import type { McpToolResult } from '../../session-tools/tools.ts';
 import type { HeldTestOpening } from '../step-attachment-wire.ts';
 import type { StepHold } from '../step-hold.ts';
 import type { StepProgress } from '@e2e-dev/core/lib/run/steps';
+import type { ServiceReply, ServiceWire } from '../services.ts';
 
 /** One runnable pair on the wire; the worker resolves the test function. */
 export interface WirePair {
@@ -41,7 +42,10 @@ export interface WorkerBootstrapMessage {
 }
 
 /** Everything a child-process worker can receive. */
-export type ChildProcessInbound = WorkerBootstrapMessage | MainToWorker;
+export type ChildProcessInbound = WorkerBootstrapMessage | ServiceReplyMessage | MainToWorker;
+
+/** Everything a child-process worker can send. */
+export type ChildProcessOutbound = ServiceCallMessage | WorkerToMain;
 
 export interface WorkerBootstrap {
   readonly configPath: string;
@@ -77,6 +81,8 @@ export interface WorkerBootstrap {
   readonly aiTrace: boolean;
   /** Whether each top-level step waits for the runner's `step-release` (`e2e run --step`). */
   readonly holdSteps: boolean;
+  /** Serialized service values from the runner for the `services` fixture. */
+  readonly services: ServiceWire;
 }
 
 export interface RunUnitMessage {
@@ -86,6 +92,8 @@ export interface RunUnitMessage {
   readonly file: string;
   readonly absolutePath: string;
   readonly pairs: readonly WirePair[];
+  /** Set when the unit is one of several its file was cut into; see `WorkUnit.split`. */
+  readonly split?: true;
   /**
    * Set when the run has a `--max-failures` limit. Only the runner counts
    * failures toward it, so after each result that counts the worker starts
@@ -148,15 +156,15 @@ export interface StepReleaseMessage {
 }
 
 /**
- * A request to read the screen at the held step or pause named by `holdId`.
- * The worker handles it right away, like `step-release`, then sends a
- * `screen-reply`.
+ * A request to read the screen or app log at the held step or pause named by
+ * `holdId`. The worker handles it right away, like `step-release`, then sends
+ * a `screen-reply` or `logs-reply`.
  */
-export interface ScreenRequestMessage {
-  readonly type: 'screen-request';
+export type HoldRequestMessage = {
+  readonly type: 'screen-request' | 'logs-request';
   readonly holdId: string;
   readonly requestId: string;
-}
+};
 
 /**
  * Requests for a held test attachment. The attach request names a hold.
@@ -189,6 +197,13 @@ type StepAttachmentCancelMessage = {
   readonly requestId: string;
 };
 
+/** Reply to a `service-call` message. */
+type ServiceReplyMessage = {
+  readonly type: 'service-reply';
+  readonly requestId: string;
+  readonly reply: ServiceReply;
+};
+
 export type MainToWorker =
   | RunUnitMessage
   | InterruptMessage
@@ -196,7 +211,7 @@ export type MainToWorker =
   | TerminateMessage
   | PingMessage
   | StepReleaseMessage
-  | ScreenRequestMessage
+  | HoldRequestMessage
   | StepAttachmentRequestMessage
   | StepAttachmentCancelMessage
   | ContinueMessage;
@@ -319,6 +334,13 @@ export interface ScreenReplyMessage {
   readonly screen?: string;
 }
 
+/** The reply to `logs-request`. The logs are absent if the wait has ended. */
+type LogsReplyMessage = {
+  readonly type: 'logs-reply';
+  readonly requestId: string;
+  readonly logs?: readonly string[];
+};
+
 /**
  * Replies to attachment requests. The worker redacts each result with the
  * attempt's secret ledger before sending it.
@@ -334,6 +356,20 @@ type StepAttachmentReplyMessage = {
   readonly type: 'step-attachment-reply';
   readonly requestId: string;
   readonly response: StepAttachmentResponse;
+};
+
+/**
+ * Request from a test to call a service function. The runner runs the real
+ * function and replies with a `service-reply`. Service calls don't have a
+ * timeout because the test's deadline covers them.
+ */
+type ServiceCallMessage = {
+  readonly type: 'service-call';
+  readonly requestId: string;
+  /** The function's index in `ServiceWire.functions`. */
+  readonly call: number;
+  /** The arguments, serialized in base64. */
+  readonly args: string;
 };
 
 /** The hold `holdId` names ended without a release: its step was abandoned, or its attempt ended. */
@@ -446,6 +482,7 @@ export type WorkerToMain =
   | StepHoldMessage
   | StepCancelMessage
   | ScreenReplyMessage
+  | LogsReplyMessage
   | StepAttachmentReplyMessage
   | OutputMessage
   | NoticeMessage

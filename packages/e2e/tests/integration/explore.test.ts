@@ -11,10 +11,11 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { defineTool } from '@e2e-dev/core/lib/agent/public';
-import type { StepExecutor } from '@e2e-dev/core/lib/agent/executor';
+import type { ExecutorExtension, StepExecutor } from '@e2e-dev/core/lib/agent/executor';
+import { createProjectTools } from '@e2e-dev/core/lib/agent/default-agent';
 import { explore, type ExploreOptions, type ExploreOutcome } from '../../src/explore/index.ts';
 import { FINDING_TOOL_NAME } from '../../src/explore/executor.ts';
-import type { RunEvent } from '../../src/index.ts';
+import { defineService, type RunEvent } from '../../src/index.ts';
 import type { ModelInstance } from '@e2e-dev/core/lib/types';
 import { installFakeLoopModel, loopCalls, nodeIdFor, type LoopCall, type LoopToolCall } from '../helpers/fake-loop-model.ts';
 import { extracted, fakeCalls, installFakeModel, type FakeCall } from '../helpers/fake-model.ts';
@@ -233,7 +234,11 @@ describe('e2e explore', () => {
         },
         loop: () => [{ toolName: 'complete_step', input: { status: 'passed', summary: 'Looked' } }],
       });
-      const outcome = await runExplore(changed, app, model, { goal: undefined, changedSince: 'base' });
+      // A merge request pipeline: the brief opens with the merge request. Set whole, so a GitHub Actions run's own event is not read.
+      const env = { ...process.env, GITHUB_ACTIONS: undefined, GITLAB_CI: 'true', CI_MERGE_REQUEST_IID: '5', CI_MERGE_REQUEST_TITLE: 'Show the counter', CI_MERGE_REQUEST_DESCRIPTION: 'The home page shows the count.' };
+      const outcome = await runExplore(changed, app, model, { goal: undefined, changedSince: 'base', env });
+      expect(planCalls[0]!.system).toContain('<change>\nChanged since');
+      expect(planCalls[0]!.system).toContain('files.\n\nPull request !5: Show the counter\n  The home page shows the count.\n\nCommit messages, newest first:\n- Show the counter value');
       expect(planCalls[0]!.instruction).toContain('Goal: Explore what this change affects and find bugs in it');
       expect(planCalls[0]!.instruction).toContain('Plan from the code change between <change> and </change> in the context.');
       expect(planCalls[0]!.instruction).not.toContain('<output>{count}</output>');
@@ -315,6 +320,38 @@ describe('e2e explore', () => {
     expect(outcome.status).toBe('passed');
     expect(outcome.report.run.explore!.findings[0]).toMatchObject({ kind: 'warning', severity: 1 });
     expect(outcome.notices).toEqual([]);
+  }, 120_000);
+
+  it("starts the config's services before it explores and stops them after", async () => {
+    const events: string[] = [];
+
+    const model = installExploreModel({
+      plan: () => {
+        events.push('plan');
+
+        return { decision: 'finish', summary: 'Looked around.' };
+      },
+      loop: () => [{ toolName: 'complete_step', input: { status: 'passed', summary: 'unused' } }],
+    });
+
+    const outcome = await runExplore(project, app, model, {
+      rawConfig: {
+        targets: [{ name: 'web', engine: web(), app: { url: app.url } }] as never,
+        agents: { default: { model } },
+        services: {
+          inbox: defineService({
+            async *start() {
+              events.push('start inbox');
+              yield {};
+              events.push('stop inbox');
+            },
+          }),
+        },
+      },
+    });
+
+    expect(outcome.report.run.errors).toEqual([]);
+    expect(events).toEqual(['start inbox', 'plan', 'stop inbox']);
   }, 120_000);
 
   it('redacts a registered secret value the goal spells out from the title, artifact names, report, and model input', async () => {
@@ -553,6 +590,59 @@ describe('e2e explore', () => {
     expect(outcome.report.run.results[0]!.attempts[0]!.error?.code).toBe('AUTOMATION_UNSUPPORTED');
     expect(notices).toEqual(['agents.default is a custom executor ("house-brain"); explore runs the built-in agent instead, with the model that executor brought']);
   }, 120_000);
+
+  it('explores on a custom executor that takes an extension and answers the planner, with no model configured', async () => {
+    const questions: string[] = [];
+    const extensions: ExecutorExtension[] = [];
+    const steps: string[] = [];
+    const brain = (extension: ExecutorExtension | undefined): StepExecutor => ({
+      name: 'house-brain',
+      runStep: async (context) => {
+        steps.push(context.step.instruction);
+        const report = createProjectTools(context, extension?.tools ?? {})[FINDING_TOOL_NAME]!;
+        await report.execute!(COUNTER_FINDING as never, { toolCallId: 'call-1', messages: [] } as never);
+        return { status: 'passed', summary: 'Looked at the counter' };
+      },
+      answer: async (question) => {
+        questions.push(question.prompt);
+        const plan = questions.length === 1 ? { decision: 'step', title: 'Counter', instruction: 'Look at the counter', summary: '' } : { decision: 'finish', title: '', instruction: '', summary: 'One defect.' };
+        return { text: JSON.stringify(extracted(plan)), modelId: 'house-1' };
+      },
+      extend: (added) => {
+        extensions.push(added);
+        return brain(added);
+      },
+    });
+    const notices: string[] = [];
+    const outcome = await explore({
+      cwd: project.dir,
+      rawConfig: { targets: [{ name: 'web', engine: web(), app: { url: app.url } }] as never, agents: { default: { executor: brain(undefined) } } },
+      goal: 'Explore the home page and find bugs',
+      maxSteps: 2,
+      timeoutMs: 180_000,
+      notice: (message) => notices.push(message),
+    });
+    expect(notices).toEqual([]);
+    expect(steps).toEqual(['Look at the counter']);
+    expect(extensions).toHaveLength(1);
+    expect(extensions[0]!.system).toContain('Exploration mode');
+    expect(Object.keys(extensions[0]!.tools ?? {})).toEqual([FINDING_TOOL_NAME]);
+    // The planner's grammar travels in the question, since no provider enforces it.
+    expect(questions[0]).toContain('Response schema (JSON Schema):');
+    expect(outcome.report.run.explore).toMatchObject({ ended: 'finished', findings: [{ title: COUNTER_FINDING.title, step: 1 }] });
+    expect(outcome.report.run.explore!.steps.map((step) => step.title)).toEqual(['Counter']);
+    assertValidReport(outcome.report);
+  }, 120_000);
+
+  it('rejects a custom executor that takes an extension but answers no question, when no model plans for it', async () => {
+    const custom: StepExecutor = { name: 'mute-brain', runStep: async () => ({ status: 'passed', summary: 'never runs' }), extend: () => custom };
+    await expect(
+      explore({ cwd: project.dir, rawConfig: { targets: [{ name: 'web', engine: web(), app: { url: app.url } }] as never, agents: { default: { executor: custom } } } }),
+    ).rejects.toMatchObject({
+      code: 'MODEL_UNAVAILABLE',
+      message: expect.stringContaining('explore plans each step with a model, which the executor "mute-brain" does not answer for, and agents.default has none'),
+    });
+  }, 60_000);
 
   it('lets the explorer sign in with a configured credential through type_secret, never seeing the password', async () => {
     const planPrompts: string[] = [];

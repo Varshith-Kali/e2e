@@ -9,7 +9,6 @@
  * a machine down the hall are each one small provider in user code.
  */
 
-import { createRequire } from 'node:module';
 import path from 'node:path';
 import {
   ConfigurationError,
@@ -23,6 +22,7 @@ import {
 } from '@e2e-dev/core/engine';
 import { isSlotBinding, type DeviceClientConfig, type DeviceDaemon, type DeviceSource, type SlotBinding } from './bindings.ts';
 import { message } from './errors.ts';
+import { installedPackage } from './lease/package.ts';
 import { isLink } from './links.ts';
 import { cancelled } from './support.ts';
 import type { MobileOptions, MobilePlatform } from './options.ts';
@@ -69,7 +69,7 @@ export interface DeviceRequest {
  * JSON data only: a lease travels from the runner process to the worker that
  * drives it through the environment.
  */
-export interface DeviceLease extends Omit<SlotBinding, 'leaseId'> {
+export interface DeviceLease extends Omit<SlotBinding, 'leaseId' | 'session'> {
   /**
    * The provider's handle on the lease (a session id); named in progress
    * lines and handed back to `release`. A provider may keep further fields on
@@ -112,6 +112,8 @@ export interface DeviceReleaseContext {
   readonly env: Readonly<Record<string, string | undefined>>;
   /** Aborts when the cleanup budget is spent. */
   readonly signal: AbortSignal;
+  /** Remaining cleanup budget in milliseconds when `release` starts. */
+  readonly timeoutMs?: number | undefined;
   readonly log: (line: string) => void;
 }
 
@@ -196,8 +198,12 @@ export async function recordLease(provider: RecordingDeviceProvider, lease: Devi
   return recording;
 }
 
-/** The agent-device this package pins exactly, read from its manifest: the version every worker's client is. */
-const AGENT_DEVICE_VERSION = (createRequire(import.meta.url)('../package.json') as { dependencies: Record<string, string> }).dependencies['agent-device']!;
+let resolvedAgentDeviceVersion: string | undefined;
+
+/** The installed agent-device version, resolved when a provider first needs it. */
+function agentDeviceVersion(): string {
+  return resolvedAgentDeviceVersion ??= installedPackage(import.meta.resolve('agent-device')).version;
+}
 
 /** An object with a lease id: something the provider granted and `release` is owed, whatever the field check makes of it. */
 function isGrantedLease(value: unknown): value is Pick<DeviceLease, 'id'> {
@@ -206,8 +212,9 @@ function isGrantedLease(value: unknown): value is Pick<DeviceLease, 'id'> {
 
 /** A granted lease checked field by field: the engine trusts nothing it did not write. */
 function isDeviceLease(lease: Pick<DeviceLease, 'id'>): lease is DeviceLease {
-  // `leaseId` is the engine's own field on a binding; a provider may keep a field of that name on its lease.
-  const declared: unknown = { ...lease, leaseId: undefined };
+  // `leaseId` and `session` are the engine's own fields on a binding; a provider may keep fields of those names on its
+  // lease, and the binding built from it never copies them.
+  const declared: unknown = { ...lease, leaseId: undefined, session: undefined };
   return isSlotBinding(declared) && (declared.daemon !== undefined || declared.client !== undefined);
 }
 
@@ -260,7 +267,7 @@ export class LeasedDevices implements DeviceSource {
           targetName: info.targetName,
           slot,
           slots: info.slots,
-          agentDeviceVersion: AGENT_DEVICE_VERSION,
+          agentDeviceVersion: agentDeviceVersion(),
           app,
           appPath,
           projectRoot: info.projectRoot,
@@ -295,7 +302,7 @@ export class LeasedDevices implements DeviceSource {
     const leases = this.held.get(info.targetName);
     this.held.delete(info.targetName);
     if (leases === undefined || leases.length === 0) return;
-    const context = { runId: info.runId, targetName: info.targetName, env: info.env, signal: info.signal, log: (line: string) => info.log(`${provider.name}: ${line}`) };
+    const context = { runId: info.runId, targetName: info.targetName, env: info.env, signal: info.signal, timeoutMs: info.timeoutMs, log: (line: string) => info.log(`${provider.name}: ${line}`) };
     await allOrFirstFailure(
       leases.map((lease) => () => provider.release(lease, context)),
       `device provider "${provider.name}" could not release a device`,
