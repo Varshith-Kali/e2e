@@ -18,7 +18,7 @@ import { copyFileSync, mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import type { ToolSet } from 'ai';
 import { z } from 'zod';
-import { projectTools } from '@e2e-dev/core/lib/agent/default-agent';
+import { createProjectTools } from '@e2e-dev/core/lib/agent/default-agent';
 import type { ExecutorNode, StepExecutorContext } from '@e2e-dev/core/lib/agent/executor';
 import { projectTree, redactNode, type NodeRedaction } from '@e2e-dev/core/lib/agent/observation';
 import { imagePointToViewport } from '@e2e-dev/core/lib/agent/point-tap';
@@ -131,8 +131,8 @@ export function createSessionCatalog(options: CatalogOptions): SessionCatalog {
   const defined = options.tools;
   const readOnly = new Set(['observe', 'locate', 'test_lines', 'screenshot']);
   const project: ToolSet = {};
-  for (const [name, tool] of Object.entries(projectTools(context, defined))) {
-    if (name in builtIn) {
+  for (const [name, tool] of Object.entries(createProjectTools(context, defined))) {
+    if (Object.hasOwn(builtIn, name)) {
       options.warn(`project tool "${name}" is not served over MCP: the name belongs to a built-in session tool`);
       continue;
     }
@@ -177,15 +177,16 @@ async function saveScreenshot(
 }
 
 /**
- * The session's `observe`: the whole screen, every time. Action results
- * report what changed since the last screen, as they do
- * for the testing agent; a coding agent that asks to look wants everything,
- * and the presenter takes that screen as the new baseline for later changes.
+ * The session's `observe`: the whole screen, every time, folded as the
+ * session's presenter folds it. Action results report what changed since the
+ * last screen, as they do for the testing agent; a coding agent that asks to
+ * look wants the whole screen, and the presenter takes it as the new
+ * baseline for later changes.
  */
 function fullObserveTool(context: Pick<StepExecutorContext, 'observe'>, screen: Pick<ScreenPresenter, 'initial'>): ToolSet[string] {
   return {
     description:
-      'Look at the whole current screen: every node with its id, role, name, and state. Action results report only what changed since the last screen; call this to list everything, including any subtree an action result folded to one line, or after waiting for something in progress.',
+      'Look at the whole current screen: each node with its id, role, name, and state. On a large screen, hidden nodes and long runs of like nodes are counted on one line each; read those with run_code. Action results report only what changed since the last screen, with large unchanged subtrees folded to one line each; call this to see the whole screen again, including any subtree an action result folded, or after waiting for something in progress.',
     inputSchema: z.object({}).strict(),
     execute: async () => screen.initial(await context.observe()),
   };

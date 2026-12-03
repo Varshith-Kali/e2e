@@ -1,8 +1,9 @@
 ---
 title: Caching
-description: Replay verified agent actions without model calls, and let the agent take over when the app changes.
+description: "Replay verified agent actions from the replay cache with zero model calls, and let the agent take over when the UI changes."
 "og:image": "https://e2e.com/docs/images/og/cache.png?v=d035986b13"
 "twitter:image": "https://e2e.com/docs/images/og/cache.png?v=d035986b13"
+keywords: [replay cache, cost, speed]
 ---
 
 import { VideoCard } from './snippets/video-card.jsx';
@@ -64,7 +65,7 @@ In the JSON report, `step.cache.write` records what happened to the entry:
 | `kept` | Existing entry left as is. |
 | `unconfirmed` | Not saved because no verification check passed after the step. |
 | `evicted` | Deleted because the replay failed, needed repair, or wasn't confirmed before a failure. |
-| `no-change` | Not saved because no visible control or route changed (including steps that only touch a [cross-origin iframe](/browser#reach-into-an-iframe)). Such a step runs live on every run. |
+| `no-change` | Not saved because no visible control or route changed (including steps that only touch a [cross-origin iframe](/reference/web#framelocator)). Such a step runs live on every run. |
 | `not-written` | Not saved because the cache store rejected it (for example, exceeding the size limit). |
 
 If a test fails partway through, e2e still saves any earlier steps that were
@@ -138,7 +139,15 @@ model calls:
 1. **Check the starting screen** to make sure the app is on the same route.
 2. **Replay each recorded action**, matching controls by role, name, test
    ID, and surrounding context. e2e waits for controls to appear and stops
-   if a match is ambiguous.
+   if a match is ambiguous. A tap, hover, or drag at a point recorded inside
+   a control waits until the point lands inside that control on screen, and
+   a drag that waits for one end stops if a control named like the other
+   end appears meanwhile, or leaves while the recorded point has to pick
+   between them. While it waits for a control it found by test ID, it never
+   falls back to a same-named control without that ID, and a drag whose drop
+   point is ambiguous stops even while a source already on screen is still
+   loading (hidden, without a box, or out of view); a source not on screen
+   yet still waits.
 3. **Check the end state** (final route plus the controls that appeared,
    disappeared, or changed state).
 4. **Finish with zero model calls**, or hand off to the live agent with a
@@ -201,7 +210,7 @@ also says so on the step's line, on every run until the step changes:
 | `invalid-entry` | Recording is unreadable, too large, or from an incompatible schema. | Run `npx e2e cache clear`. |
 | `truncated` | Recording hit a size or action limit ([see below](#limits-and-gaps)). | Split the step into smaller goals, or pass secrets as `Secret` handles. |
 | `wrong-context` | App started on a different route than recorded. | Open the same screen before the step. |
-| `target-not-found` | A recorded control didn't appear within 15 seconds. | If the UI changed, the next passing run updates the cache. Give unnamed controls labels or put them in named containers. |
+| `target-not-found` | A recorded control didn't appear within 15 seconds. For a tap, hover, or drag at a recorded point, that includes a control that stayed hidden or outside the viewport. | If the UI changed, the next passing run updates the cache. Give unnamed controls labels or put them in named containers. |
 | `target-ambiguous` | Multiple controls matched where the recording expected one (or the count of matching controls changed). | Give repeated controls distinct names or use unique test data. |
 | `gap` | An action can't be replayed safely ([see below](#limits-and-gaps)). | Let the agent handle it live, or pass stable values via `params`. |
 | `action-failed` | The app rejected a replayed action. | Check the app. |
@@ -333,6 +342,11 @@ Strict mode fails any recording whose UI or cache key changed with
 Alternate-key detection only applies to the built-in file store (not a
 custom `cache.store`), and steps that were never recorded yet, hit a store
 read failure, or have a `gap` or `truncated` recording still run live.
+
+A step recorded by an earlier release also runs live, with the reason
+`no-entry`, when the path to one of its `unique()` values contains `|` or
+`}}`, or ends in `}`: strict mode can't tell that its cache key changed.
+Refresh it with the steps below.
 
 To refresh a stale recording:
 

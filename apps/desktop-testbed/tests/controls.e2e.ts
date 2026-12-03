@@ -166,6 +166,11 @@ test.describe('controls window', () => {
     // A tab list selects by label too, and checks the tab shows it is selected.
     await screen.getByRole('tablist').selectOption('First');
     await expect(first).toBeSelected();
+    // Its options are its tabs alone: the first tab's page holds a radio button "Third" and a text "Second".
+    const missing = await screen.getByRole('tablist').selectOption('Third').then(() => undefined, (error: unknown) => error);
+    expect(String(missing)).toMatch(/no option "Third"/);
+    await screen.getByRole('tablist').selectOption('Second');
+    await expect(second).toBeSelected();
   });
 
   test('types text whose characters take two UTF-16 units each, whole', async ({ screen }) => {
@@ -214,6 +219,12 @@ test.describe('controls window', () => {
       await expect(screen.getByText('Delete draft?')).toBeHidden();
     });
   }
+
+  test('finds a label by its text, and the value it names by its own text or by that label', async ({ screen }) => {
+    await expect(screen.getByText('Words')).toHaveText('Words');
+    await expect(screen.getByText('5')).toHaveAccessibleName('Words');
+    await expect(screen.getByLabel('Words')).toHaveCount(2);
+  });
 
   test('waits for a disabled list to be enabled before it selects an option', async ({ screen }) => {
     await expect(screen.getByRole('combobox', 'Size')).toBeDisabled();

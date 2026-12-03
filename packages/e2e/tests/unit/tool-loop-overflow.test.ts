@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { createToolLoopExecutor } from '@e2e-dev/core/lib/agent/tool-loop';
-import { projectTools } from '@e2e-dev/core/lib/agent/default-agent';
+import { createProjectTools } from '@e2e-dev/core/lib/agent/default-agent';
 import { defineTool } from '@e2e-dev/core/lib/agent/tool';
 import { resolveConfig } from '../../src/config/resolve-run.ts';
 import { defineEngine, type EngineHandle, type SemanticNode } from '@e2e-dev/core/lib/engine/index';
@@ -21,7 +21,7 @@ runAgentStepsOnFakeTime();
 /** A real fixture graph with an in-memory engine and no runner process or model provider. */
 function runtime(engine: EngineHandle, overrides: Partial<E2EConfig> = {}) {
   const config = resolveConfig(
-    { targets: [{ name: 'fake', platform: 'custom', engine }], cache: 'off', ...overrides },
+    { targets: [{ name: 'fake', engine }], cache: 'off', ...overrides },
     { projectRoot: process.cwd(), env: {} },
   );
   const signal = new AbortController().signal;
@@ -44,7 +44,7 @@ function runtime(engine: EngineHandle, overrides: Partial<E2EConfig> = {}) {
   return { fixtures, steps };
 }
 
-const engine = () => defineEngine({ name: 'fake', version: '1', spiVersion: 1, observe: async () => snapshot([]) });
+const engine = () => defineEngine({ name: 'fake', version: '1', spiVersion: 1, platform: 'custom', observe: async () => snapshot([]) });
 
 /** A screen whose text is far longer than the overflow clip, as a dense page is. */
 const bigScreen = () =>
@@ -52,6 +52,7 @@ const bigScreen = () =>
     name: 'fake',
     version: '1',
     spiVersion: 1,
+    platform: 'custom',
     observe: async () =>
       snapshot(Array.from({ length: 600 }, (_, i) => ({ ref: { id: `n${String(i)}`, revision: '' }, role: 'text', name: `row ${String(i)} ${'x'.repeat(40)}` }))),
   });
@@ -62,6 +63,7 @@ const changingBigScreen = (variant: () => number) =>
     name: 'fake',
     version: '1',
     spiVersion: 1,
+    platform: 'custom',
     observe: async (_context, options) =>
       snapshot(
         Array.from({ length: 600 }, (_, i) => ({
@@ -81,6 +83,7 @@ const foldingBigScreen = (variant: () => number) =>
     name: 'fake',
     version: '1',
     spiVersion: 1,
+    platform: 'custom',
     observe: async () => {
       const rows = Array.from({ length: 880 }, (_, i) => ({
         ref: { id: `n${String(i)}`, revision: '' },
@@ -113,7 +116,7 @@ describe('tool loop context overflow', () => {
       if (turn === 2) throw new Error(OVERFLOW);
       return [{ toolName: 'complete_step', input: { status: 'passed', summary: 'read the rows' } }];
     });
-    const executor = kind === 'assert' ? createToolLoopExecutor({ name: 'custom-loop', tools: context => projectTools(context, { peek }), buildPrompt: async context => (await context.observe()).text }) : undefined;
+    const executor = kind === 'assert' ? createToolLoopExecutor({ name: 'custom-loop', tools: context => createProjectTools(context, { peek }), buildPrompt: async context => (await context.observe()).text }) : undefined;
     const { fixtures, steps } = runtime(bigScreen(), { agents: { default: executor === undefined ? { tools: { peek }, model } : { executor, model } } });
 
     await fixtures.agent[kind]('read the big output');

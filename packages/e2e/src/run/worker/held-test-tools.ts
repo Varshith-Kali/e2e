@@ -21,8 +21,7 @@ import { sessionRecordings } from '@e2e-dev/core/lib/run/recordings';
 import { StepRecorder } from '@e2e-dev/core/lib/run/steps';
 import type { SessionCatalog } from '../../session-tools/catalog.ts';
 import type { SessionRecorder } from '../../session-tools/recording.ts';
-import { createSessionScreenPresenter } from '../../session-tools/screen.ts';
-import { actionResult, catalogLine, describeToolDetail, errorResult, firstScreenLine, invokeTool, redactResult, unavailableSessionTool } from '../../session-tools/tools.ts';
+import { actionResult, catalogLine, catalogTool, describeToolDetail, errorResult, firstScreenLine, invokeTool, redactResult, sessionScreen, unavailableSessionTool } from '../../session-tools/tools.ts';
 import { sessionFills, sessionSecretLines, sessionSecretParams } from '../../session-tools/secrets.ts';
 import { heldTestToolCallScope } from './held-test-tool-scope.ts';
 import type { StepAttachmentRequest, StepAttachmentResponse, StepHoldMessage } from './protocol.ts';
@@ -153,7 +152,7 @@ export class HeldTestTools {
     const { attempt, redact, target } = this.options.runtime;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, attempt.signal]);
-    const screen = createSessionScreenPresenter();
+    const screen = sessionScreen();
 
     const attachment: Attachment = {
       id: requestId,
@@ -194,7 +193,7 @@ export class HeldTestTools {
         opening: {
           target: redact(target.name),
           platform: redact(target.platform),
-          engine: engine === undefined ? undefined : {
+          engine: {
             name: redact(engine.name),
             version: redact(engine.version),
           },
@@ -283,7 +282,7 @@ export class HeldTestTools {
 
   /** Resolves a catalog entry, excluding inherited object members. */
   private tool(catalog: SessionCatalog, name: string): SessionCatalog['tools'][string] {
-    const tool = Object.hasOwn(catalog.tools, name) ? catalog.tools[name] : undefined;
+    const tool = catalogTool(catalog, name);
 
     if (tool !== undefined) {
       return tool;
@@ -504,7 +503,7 @@ export class HeldTestTools {
         }
       },
       runCode: {
-        engineFixtures: Object.keys(this.options.target.engine?.fixtures ?? {}),
+        engineFixtures: Object.keys(this.options.target.engine.fixtures ?? {}),
         attempt: (requestSignal) => {
           // Each call runs in its own phase of the attachment's one budget, cancelled with that call.
           statementBudget.enter(requestSignal ?? signal, Number.POSITIVE_INFINITY);

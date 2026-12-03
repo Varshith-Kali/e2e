@@ -93,7 +93,7 @@ package. Use API keys in CI.
 
 - There is no implicit default model. Without one, the first test that
   takes the built-in agent's `agent` fixture stops the run with one `MODEL_UNAVAILABLE` (exit 2); a
-  model-less custom executor fails only `waitFor` and `extract` this way; tests with no `agent.*`
+  model-less custom executor fails only `waitFor` and `extract` this way, and not when it answers them itself as `@e2e-dev/acp` does; tests with no `agent.*`
   steps need no model.
 - A model GitHub Copilot does not serve to the account (common on Copilot
   Free, which
@@ -136,10 +136,8 @@ export default {
 } satisfies E2EConfig;
 ```
 
-- `targets` is required and each UI target names its engine (`web()`,
-  `mobile()`, `desktop()`); there is no default engine. A tools-only target
-  (agent tools and `request` calls to absolute URLs) may omit `engine` and
-  must set `platform`.
+- `targets` is required. Each target names its engine (`web()`,
+  `mobile()`, `desktop()`). There is no default engine.
 - A string `password` or secret is checked at load (6+ code points): set
   `ADMIN_PASSWORD` or `E2E_USER_ADMIN_PASSWORD` first, or defer to fill time
   with `() => process.env.ADMIN_PASSWORD ?? ''`. Other sensitive values go
@@ -238,6 +236,12 @@ opened on `127.0.0.1` or `[::1]` unless that host is in `allowedDevOrigins`;
 the App Router's empty `role="alert"` route announcer means
 `getByRole('alert')` needs a text filter. Full reference:
 docs/frameworks/nextjs.mdx.
+
+Vite: `e2e init` writes the target (the `dev` script, locally and in CI, on
+the `vite` command's `--port`, else 5173). It keeps the placeholder when
+`vite.config.*` sets another port, a backend (Laravel, Symfony, Rails,
+Django) serves the app, or the dev server uses HTTPS. Full reference:
+docs/reference/cli.mdx, "Vite apps".
 
 ### Start the app's dependencies as services
 

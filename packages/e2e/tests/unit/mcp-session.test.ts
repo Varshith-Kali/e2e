@@ -163,7 +163,7 @@ describe('session screen presenter', () => {
       loadConfig: async (configPath) => ({
         ...resolveConfig(
           {
-            targets: [{ name: 'kiosk', platform: 'kiosk', engine: fake.engine, app: FAKE_APP }],
+            targets: [{ name: 'kiosk', engine: fake.engine, app: FAKE_APP }],
             credentials: { admin: { username: 'admin', password: 'kiosk-pw' } },
           } as never,
           { projectRoot: dir, env: {}, configPath },

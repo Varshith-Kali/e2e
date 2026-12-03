@@ -10,6 +10,9 @@ use crate::windows::{self, Rect};
 use serde::Serialize;
 use std::time::Instant;
 
+mod chrome;
+use chrome::{system_title_bar_control, title_bar_band, window_chrome};
+
 /// The most nodes one snapshot reads; a window with more is read in part (`truncated`).
 const MAX_NODES: usize = 8_000;
 
@@ -18,7 +21,7 @@ const MAX_NODES: usize = 8_000;
 pub(crate) const MAX_CHILDREN: usize = MAX_NODES;
 
 /// Every attribute one request reads of a node.
-const ATTRIBUTES: [&str; 18] = [
+const ATTRIBUTES: [&str; 19] = [
     "AXRole",
     "AXSubrole",
     "AXTitle",
@@ -37,6 +40,7 @@ const ATTRIBUTES: [&str; 18] = [
     "AXVerticalScrollBar",
     "AXHorizontalScrollBar",
     "AXHeadingLevel",
+    "AXDisclosing",
 ];
 
 #[derive(Serialize)]
@@ -59,7 +63,8 @@ pub struct RawNode {
     description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hint: Option<String>,
-    /// A heading's level, 1-based, from `AXHeadingLevel` (macOS 26).
+    /// A heading's level, 1-based, from `AXHeadingLevel` (macOS 26), else from the number a web view reports as the
+    /// heading's value.
     #[serde(skip_serializing_if = "Option::is_none")]
     level: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,6 +139,11 @@ struct Walk {
     focus_unknown: bool,
     /// The window's own title-bar buttons, as it names them (`AXCloseButton`, ...); `None` when it names none.
     chrome: Option<Vec<Element>>,
+    /// The band of the screen, top to bottom, the window's title-bar buttons sit in; `None` when it names none.
+    title_bar: Option<(f64, f64)>,
+    /// What macOS draws over the window's title bar as windows of the app's own (`windows::drawn_over_title_bar`), read
+    /// only when a menu button sits in the title-bar band: listing every window on screen is not free.
+    drawn: Option<Vec<Rect>>,
     nodes: usize,
     complete: bool,
     /// Whether the deadline stopped the read.
@@ -173,6 +183,7 @@ struct Read {
     focused: Option<bool>,
     selected: Option<bool>,
     expanded: Option<bool>,
+    disclosing: Option<bool>,
     bounds: Option<Rect>,
     placeholder: Option<String>,
     help: Option<String>,
@@ -197,6 +208,7 @@ fn read(element: &Element) -> Result<Read, ax::AXError> {
     let focused = take(7).and_then(|value| value.boolean());
     let selected = take(8).and_then(|value| value.boolean());
     let expanded = take(9).and_then(|value| value.boolean());
+    let disclosing = take(18).and_then(|value| value.boolean());
     let bounds = match (take(10), take(11)) {
         (Some(Value::Point(x, y)), Some(Value::Size(width, height))) => Some(Rect { x, y, width, height }),
         _ => None,
@@ -221,6 +233,7 @@ fn read(element: &Element) -> Result<Read, ax::AXError> {
         focused,
         selected,
         expanded,
+        disclosing,
         bounds,
         placeholder,
         help,
@@ -236,6 +249,15 @@ fn level_of(value: Option<Value>) -> Option<u32> {
     match value {
         Some(Value::Number(number)) if number.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(&number) => Some(number as u32),
         _ => None,
+    }
+}
+
+/// The value a node shows as text. A web view reports a heading's level as its value, a number, and the heading's text
+/// as its title, so a heading's number is its level and never its text.
+fn shown_value(role: &str, value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::Number(_)) if role == "heading" => None,
+        value => value.and_then(Value::display),
     }
 }
 
@@ -266,9 +288,10 @@ fn floats(role: &str) -> bool {
     matches!(role, "menu" | "popover")
 }
 
-/// Whether a node shows as expanded. A disclosure triangle shows its state as its value, and has no `AXExpanded`.
-fn expanded(role: &str, expanded: Option<bool>, toggle: Option<u8>) -> bool {
-    expanded == Some(true) || (role == "disclosure" && toggle == Some(1))
+/// Whether a node shows as expanded. A disclosure triangle shows its state as its value, and an outline row says
+/// whether its children show as `AXDisclosing`; neither has `AXExpanded`, which wins when an element has both.
+fn expanded(role: &str, expanded: Option<bool>, disclosing: Option<bool>, toggle: Option<u8>) -> bool {
+    expanded.or(disclosing) == Some(true) || (role == "disclosure" && toggle == Some(1))
 }
 
 /// Whether a node shows as selected. A menu reports its highlighted item as selected: that is where the pointer is, not
@@ -404,6 +427,11 @@ fn push(actions: &mut Vec<&'static str>, action: &'static str) {
 }
 
 impl Walk {
+    /// What macOS draws over the title bar, read the first time it is asked for in this snapshot.
+    fn drawn_rects(&mut self) -> Vec<Rect> {
+        self.drawn.get_or_insert_with(|| windows::drawn_over_title_bar(self.pid, self.window)).clone()
+    }
+
     fn expired(&self) -> bool {
         Instant::now() >= self.deadline
     }
@@ -575,6 +603,7 @@ impl Walk {
                     focused: None,
                     selected: None,
                     expanded: None,
+                    disclosing: None,
                     bounds: None,
                     placeholder: None,
                     help: None,
@@ -591,7 +620,7 @@ impl Walk {
         let chrome = match &self.chrome {
             Some(chrome) => chrome.contains(element),
             None => roles::window_control_name(read.subrole.as_deref()).is_some(),
-        };
+        } || system_title_bar_control(level == 2, &read.ax_role, read.bounds, self.title_bar, || self.drawn_rects());
         if !root && chrome {
             return None;
         }
@@ -609,7 +638,7 @@ impl Walk {
             }
             None => None,
         };
-        let text_value = if secure { None } else { read.value.as_ref().and_then(Value::display) };
+        let text_value = if secure { None } else { shown_value(role, read.value.as_ref()) };
         let name = read
             .title
             .clone()
@@ -636,7 +665,7 @@ impl Walk {
             states.push("secure");
         }
         let toggle = parse_toggle(read.value.as_ref());
-        if expanded(role, read.expanded, toggle) {
+        if expanded(role, read.expanded, read.disclosing, toggle) {
             states.push("expanded");
         }
         if roles::toggleable(role) {
@@ -685,7 +714,7 @@ impl Walk {
             value: text_value,
             description,
             hint: read.help.clone(),
-            level: if role == "heading" { read.heading_level } else { None },
+            level: if role == "heading" { read.heading_level.or_else(|| level_of(read.value.clone())) } else { None },
             placeholder: read.placeholder.clone(),
             native_id: read.identifier.clone().map(|value| NativeId { kind: "ax_identifier", value }),
             states,
@@ -775,13 +804,6 @@ pub(crate) fn content_name(texts: &[String]) -> Option<String> {
     label(Some(texts.iter().map(|text| text.trim()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" ")))
 }
 
-/// The title-bar buttons a window names as its own; `None` when it names none, so the walk falls back to their subrole.
-fn window_chrome(window: &Element) -> Option<Vec<Element>> {
-    let buttons: Vec<Element> =
-        ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"].iter().filter_map(|name| window.element(name)).collect();
-    (!buttons.is_empty()).then_some(buttons)
-}
-
 /// Reads one window of a process.
 pub fn snapshot(request: Request) -> Outcome<RawSnapshot> {
     let window = windows::find(request.pid, request.window)?;
@@ -793,6 +815,7 @@ pub fn snapshot(request: Request) -> Outcome<RawSnapshot> {
     };
     let window_bounds = window.frame().map(|(x, y, width, height)| Rect { x, y, width, height });
     let title = window.text("AXTitle");
+    let chrome = window_chrome(&window);
     let mut walk = Walk {
         pid: request.pid,
         window: request.window,
@@ -802,7 +825,9 @@ pub fn snapshot(request: Request) -> Outcome<RawSnapshot> {
         deadline: request.deadline,
         focused,
         focus_unknown,
-        chrome: window_chrome(&window),
+        title_bar: chrome.as_deref().and_then(title_bar_band),
+        chrome,
+        drawn: None,
         nodes: 0,
         complete: !focus_unknown,
         timed_out: false,
@@ -847,7 +872,7 @@ pub fn snapshot(request: Request) -> Outcome<RawSnapshot> {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_name, expanded, inner_clip, level_of, missed, outside, selected};
+    use super::{content_name, expanded, inner_clip, level_of, missed, outside, selected, shown_value};
     use crate::ax;
     use crate::windows::Rect;
 
@@ -871,6 +896,17 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_headings_number_as_its_level_and_not_its_text() {
+        let level = ax::Value::Number(2.0);
+        assert_eq!(shown_value("heading", Some(&level)), None);
+        assert_eq!(level_of(Some(level.clone())), Some(2));
+        assert_eq!(shown_value("heading", Some(&ax::Value::Text("Settings".into()))).as_deref(), Some("Settings"));
+        assert_eq!(shown_value("statictext", Some(&level)).as_deref(), Some("2"));
+        assert_eq!(shown_value("slider", Some(&level)).as_deref(), Some("2"));
+        assert_eq!(shown_value("heading", None), None);
+    }
+
+    #[test]
     fn reads_a_node_past_the_clip_as_outside() {
         assert!(outside(Rect { x: 0.0, y: 700.0, width: 100.0, height: 20.0 }, WINDOW));
         assert!(!outside(Rect { x: 10.0, y: 10.0, width: 100.0, height: 20.0 }, WINDOW));
@@ -886,10 +922,14 @@ mod tests {
 
     #[test]
     fn reads_a_disclosure_triangle_by_its_value_and_no_menu_item_as_selected() {
-        assert!(expanded("disclosure", None, Some(1)));
-        assert!(!expanded("disclosure", None, Some(0)));
-        assert!(!expanded("checkbox", None, Some(1)));
-        assert!(expanded("treeitem", Some(true), None));
+        assert!(expanded("disclosure", None, None, Some(1)));
+        assert!(!expanded("disclosure", None, None, Some(0)));
+        assert!(!expanded("checkbox", None, None, Some(1)));
+        assert!(expanded("treeitem", Some(true), None, None));
+        // An outline row has no AXExpanded and says it shows its children as AXDisclosing.
+        assert!(expanded("treeitem", None, Some(true), None));
+        assert!(!expanded("treeitem", None, Some(false), None));
+        assert!(!expanded("treeitem", Some(false), Some(true), None));
         assert!(!selected("menuitem", Some(true), None));
         assert!(selected("row", Some(true), None));
         // An AppKit tab is the active one by its value, and no other role is selected by it.

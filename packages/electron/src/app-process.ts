@@ -5,17 +5,21 @@
  * Launches and quits run one at a time.
  */
 
+import { existsSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import type { Protocol } from 'devtools-protocol';
 import { Deadline, EngineError, pollCondition, raceAbort, TestError, type EngineAppInfo, type EngineAttemptContext, type OperationContext } from '@e2e-dev/core/engine';
 import { answerWithin, Budget } from './budget.ts';
+import type { Connection, Session } from './cdp/connection.ts';
+import { HeldInput } from './cdp/input.ts';
 import { consoleText } from './console-text.ts';
 import type { DialogRouter } from './dialogs.ts';
 import type { ElectronMainModule } from './fixtures.ts';
 import { closedWindow, invalidState, unsupported } from './errors.ts';
 import { appDirectory } from './file-bound.ts';
 import { ElectronProcess, type ProcessExit } from './launcher.ts';
-import { MainEvaluateError, MainProcess } from './main-process.ts';
+import { EvaluateError } from './evaluate.ts';
+import { MainProcess } from './main-process.ts';
 import { REFUSED_ENV, type ResolvedElectronOptions } from './options.ts';
 import { PageTarget } from './page.ts';
 import type { Windows } from './windows.ts';
@@ -34,6 +38,16 @@ export interface LaunchSetup {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly userDataDir: string;
   readonly attempt: EngineAttemptContext;
+  /** What `electron.launch()` added for this attempt, over the target's arguments and the engine's `env`. */
+  readonly extra?: LaunchExtra;
+}
+
+/** The arguments and variables one attempt's launches add to the target's own. */
+export interface LaunchExtra {
+  readonly args: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+  /** The directory the process starts in, over the engine's `cwd`. */
+  readonly cwd?: string;
 }
 
 /** How long the main process gets to answer a question whose answer is optional. */
@@ -41,6 +55,16 @@ const ANSWER_MS = 500;
 
 /** How long a killed app gets to exit, and let go of its files, before its data is deleted. */
 const EXIT_WAIT_MS = 2_000;
+
+/** How long a failed launch waits for each answer it asks the app for, to say why it failed. */
+const FAILURE_ANSWER_MS = 250;
+
+/**
+ * What a failed launch keeps of its time to say why and end the app: the main
+ * process and its ready state asked, then the app killed and its exit waited
+ * for as long again.
+ */
+const FAILURE_REPORT_MS = 3 * FAILURE_ANSWER_MS;
 
 /** How long setting the downloads directory may take of a launch's budget. */
 const DOWNLOADS_SETUP_MS = 2_000;
@@ -61,6 +85,9 @@ const INSPECTOR_GRACE_MS = 500;
 /** How many of the app's last stderr lines a failed launch quotes. */
 const QUOTED_STDERR_LINES = 10;
 
+/** The longest stderr line a launch failure quotes, in characters. */
+const QUOTED_LINE_CHARS = 500;
+
 /** One launched app. */
 interface RunningApp {
   readonly process: ElectronProcess;
@@ -69,6 +96,7 @@ interface RunningApp {
   /** Decides `main` as undefined: the app will open no inspector. */
   readonly withoutMain: () => void;
   readonly pages: Map<string, PageTarget>;
+  readonly held: HeldInput;
 }
 
 /** Where one launched app's events go: the attempt that launched it, for as long as that app is the running one. */
@@ -89,6 +117,8 @@ export interface AppDownload {
 export class AppProcess {
   private app: RunningApp | undefined;
   private exit: string | undefined;
+  /** The exit of an app a failed launch killed, which the next quit waits for. */
+  private exiting: Promise<unknown> | undefined;
   private directory: string | undefined;
   private queue: Promise<void> = Promise.resolve();
 
@@ -126,23 +156,37 @@ export class AppProcess {
   }
 
   /** Quits the running app, if any: a graceful quit within `graceMs` and the budget, then its process tree killed. */
-  async quit(budget: { readonly timeoutMs: number }, graceMs: number): Promise<void> {
+  async quit(budget: { readonly timeoutMs: number }, graceMs: number, exitWaitMs = EXIT_WAIT_MS): Promise<void> {
+    // A failed launch waited only briefly for the app it killed: its files in the user-data directory, removed after
+    // this quit, are let go of first.
+    const exiting = this.exiting;
+    this.exiting = undefined;
+    if (exiting !== undefined) await answerWithin(exiting, EXIT_WAIT_MS);
     const app = this.app;
     this.app = undefined;
     this.exit = undefined;
     this.directory = undefined;
     this.windows.clear();
     if (app === undefined) return;
-    await stop(app, Math.min(budget.timeoutMs, graceMs));
+    await stop(app, Math.min(budget.timeoutMs, graceMs), exitWaitMs);
+    if (app.process.ended === undefined && exitWaitMs < EXIT_WAIT_MS) this.exiting = app.process.exited;
   }
 
-  /** Launches the app on the attempt's user-data directory and waits for its first window to load, all within one budget. */
-  async launch(setup: LaunchSetup, operation: OperationContext): Promise<void> {
+  /**
+   * Launches the app on the attempt's user-data directory and waits for its
+   * first window to load, all within one budget: `budget` when the operation
+   * did other work before the launch, such as quitting the app.
+   */
+  async launch(setup: LaunchSetup, operation: OperationContext, budget = new Budget(operation, 'app.open')): Promise<void> {
     // One budget for the whole launch, ending a little before the operation does so the launch reports why it failed
     // rather than the operation timing out; each phase gets what the ones before it left.
-    const timeout = Math.max(1, new Budget(operation, 'app.open').waits.remaining());
+    // An operation cancelled, or out of time after the quit before it, starts no app.
+    budget.check();
+    // A failed launch then asks the app why and quits it: that is left out of the launch's own time, up to half of it.
+    // With under 1.5 s left, half is less than the report can take, so a very short launch can still end in TEST_TIMEOUT.
+    const available = budget.waits.remaining();
+    const timeout = Math.max(1, available - Math.min(FAILURE_REPORT_MS, available / 2));
     const deadline = new Deadline(timeout);
-    const left = (): number => Math.max(1, deadline.remaining());
     let app: RunningApp;
     let opened = false;
     try {
@@ -163,27 +207,39 @@ export class AppProcess {
       const window = (): Promise<PageTarget> => raceAbort(() => Promise.race([loaded(open, deadline, operation.signal), quitEarly]), operation.signal, 'waiting for the first window to load');
       let first = await window();
       opened = true;
-      // Still inside the launch: an app that quits here, or a caller that stopped waiting, fails it.
-      await raceAbort(() => Promise.race([this.setUp(app, setup, left), quitEarly]), operation.signal, 'setting up the app');
+      // Still inside the launch: an app that quits here, or a caller that stopped waiting, fails it. A window that loaded
+      // as the wait for one ran out still gets the operation's time to connect its main process and place its downloads:
+      // with none left, an app with an inspector would be taken for one with none, and save downloads where it likes.
+      const left = (): number => Math.max(1, budget.waits.remaining());
+      const reported = await raceAbort(() => Promise.race([this.setUp(app, setup, left), quitEarly]), operation.signal, 'setting up the app');
       // A splash screen can close while the app is set up: the launch ends on a window that is there.
       while (first.isClosed()) first = await window();
+      const { appPath } = setup.app;
+      // The window the launch ends on, which need not be the first registered: that one may be a splash or a blank page.
+      this.directory = appDirectory({ reported, declared: appPath === undefined ? undefined : path.resolve(setup.projectRoot, appPath), firstDocument: first.url(), projectRoot: setup.projectRoot });
       // The window that loaded is the one read, not one still on its way.
       this.windows.show(open().indexOf(first));
     } catch (cause) {
       // Read before the engine's own quit, which ends the process too.
       const exited = app.process.ended;
-      const main = exited === undefined ? await answerWithin(app.main, ANSWER_MS) : undefined;
+      const main = exited === undefined ? await answerWithin(app.main, FAILURE_ANSWER_MS) : undefined;
       // Electron can stall before its ready event on a loaded machine; say so rather than blame the app's window.
-      const ready = main === undefined ? undefined : await answerWithin(main.evaluate(({ app: electronApp }) => electronApp.isReady(), undefined), ANSWER_MS);
+      const ready = main === undefined ? undefined : await answerWithin(main.evaluate(({ app: electronApp }) => electronApp.isReady(), undefined), FAILURE_ANSWER_MS);
       const stuck = [...app.pages.values()].filter((page) => !this.windows.has(page)).length;
-      await this.quit({ timeoutMs: DISCARD_CLOSE_MS }, DISCARD_CLOSE_MS);
+      // Killed, with no graceful quit and only a moment's wait for its exit: an app that failed to launch has nothing to
+      // save, and the time is the report's. The next quit waits for the rest.
+      await this.quit({ timeoutMs: 0 }, 0, FAILURE_ANSWER_MS);
       if (cause instanceof EngineError) throw cause;
       throw launchError(setup, app.process, { exited, ready, stuck, timeout, opened }, cause);
     }
   }
 
-  /** What a launch does once the app has a window: its main process connected, its downloads placed, its versions reported. */
-  private async setUp(app: RunningApp, setup: LaunchSetup, left: () => number): Promise<void> {
+  /**
+   * What a launch does once the app has a window that loaded: its main
+   * process connected, its downloads placed, its versions reported. Resolves
+   * to the app path the main process reports, or undefined when it cannot be asked.
+   */
+  private async setUp(app: RunningApp, setup: LaunchSetup, left: () => number): Promise<string | undefined> {
     // Only now is an app with no inspector known to have none: the address is printed before the app's own code runs.
     // One that printed it is being connected to, and that has a bound of its own.
     setTimeout(() => {
@@ -197,20 +253,18 @@ export class AppProcess {
       await answerWithin(app.process.browser.root.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads }), Math.min(left(), DOWNLOADS_SETUP_MS));
     } else {
       await placeDownloads(main, downloads, Math.min(left(), DOWNLOADS_SETUP_MS));
+      await keepWindowsDrawing(main, Math.min(left(), ANSWER_MS));
     }
     const versions = await answerWithin(readVersions(app, main), left());
     if (versions !== undefined) setup.attempt.environment(versions);
-    const reported = main === undefined ? undefined : await answerWithin(main.evaluate(({ app: electronApp }) => electronApp.getAppPath(), undefined), Math.min(left(), ANSWER_MS));
-    const { appPath } = setup.app;
-    const firstDocument = this.windows.current()?.page.url() ?? '';
-    this.directory = appDirectory({ reported, declared: appPath === undefined ? undefined : path.resolve(setup.projectRoot, appPath), firstDocument });
+    return main === undefined ? undefined : await answerWithin(main.evaluate(({ app: electronApp }) => electronApp.getAppPath(), undefined), Math.min(left(), ANSWER_MS));
   }
 
   /** Starts the binary. Nothing is awaited: a binary that cannot start shows as a process that ended. */
   private start(setup: LaunchSetup): RunningApp {
     const { appPath, launchArguments } = setup.app;
-    const args = [`--user-data-dir=${setup.userDataDir}`, ...(appPath === undefined ? [] : [path.resolve(setup.projectRoot, appPath)]), ...(launchArguments ?? [])];
-    const process = new ElectronProcess({ executable: setup.executable, args, cwd: setup.projectRoot, env: launchEnv(setup.env, this.options.env) });
+    const args = [`--user-data-dir=${setup.userDataDir}`, ...(appPath === undefined ? [] : [path.resolve(setup.projectRoot, appPath)]), ...(launchArguments ?? []), ...(setup.extra?.args ?? [])];
+    const process = new ElectronProcess({ executable: setup.executable, args, cwd: path.resolve(setup.projectRoot, setup.extra?.cwd ?? this.options.cwd ?? '.'), env: launchEnv(setup.env, [this.options.env, setup.extra?.env ?? {}]) });
     let withoutMain: () => void = () => undefined;
     const none = new Promise<undefined>((resolve) => {
       withoutMain = () => resolve(undefined);
@@ -224,7 +278,7 @@ export class AppProcess {
     // Node keeps a finished process alive for its inspector's client: let go, or the app never exits.
     process.onWaitingForInspector(() => void connected.then((client) => client?.close()));
     void process.exited.then(() => connected.then((client) => client?.close()));
-    return { process, main, withoutMain, pages: new Map() };
+    return { process, main, withoutMain, pages: new Map(), held: new HeldInput() };
   }
 
   /**
@@ -262,10 +316,10 @@ export class AppProcess {
       }
       // A target that went away while it was being attached was never a window.
       if (!attaching.delete(info.targetId)) return;
-      const page = new PageTarget(info.targetId, app.process.browser.session(sessionId), info.url, info.openerId === undefined ? undefined : app.pages.get(info.openerId));
+      const page = new PageTarget(info.targetId, app.process.browser.session(sessionId), info.url, info.openerId === undefined ? undefined : app.pages.get(info.openerId), app.held);
       app.pages.set(info.targetId, page);
       // A window that has loaded nothing has no renderer and never answers: it becomes a window once it does.
-      await this.follow(page, report);
+      await this.follow(page, report, app.process.browser);
       if (current() && !page.isClosed()) this.windows.add(page);
     };
     root.on('Target.targetCreated', ({ targetInfo }) => void attach(targetInfo).catch(() => undefined));
@@ -292,7 +346,7 @@ export class AppProcess {
    * answers its dialogs, and keeps its crashed and navigated states.
    * Resolves once the page answers, which a page with a renderer does.
    */
-  private async follow(page: PageTarget, report: AppReport): Promise<void> {
+  private async follow(page: PageTarget, report: AppReport, browser: Connection): Promise<void> {
     const { session } = page;
     const { log } = report;
     let mainFrame: string | undefined;
@@ -328,17 +382,26 @@ export class AppProcess {
     });
     session.on('Page.loadEventFired', () => {
       this.windows.markLoaded(page);
-      page.emit('load');
+      page.markLoaded();
     });
     session.on('Page.frameNavigated', ({ frame }) => {
-      if (frame.parentId !== undefined) return;
+      if (frame.parentId !== undefined) {
+        page.navigatedInChildFrame();
+        return;
+      }
       mainFrame = frame.id;
       page.documentChanged();
       navigatedTo(frame.url + (frame.urlFragment ?? ''));
     });
     session.on('Page.navigatedWithinDocument', ({ frameId, url }) => {
-      if (frameId === mainFrame) navigatedTo(url);
+      if (frameId !== mainFrame) {
+        if (mainFrame !== undefined) page.navigatedInChildFrame();
+        return;
+      }
+      page.navigatedWithinDocument();
+      navigatedTo(url);
     });
+    followOtherRenderers(page, session, browser);
     const enabled = session.send('Page.enable');
     for (const start of [
       session.send('Page.getFrameTree').then(({ frameTree }) => {
@@ -374,7 +437,7 @@ export class AppProcess {
       const exiting = this.app === app && (closedWindow(cause) || /Execution context was destroyed/.test(String(cause)));
       if (exiting) await answerWithin(app.process.exited, ANSWER_MS);
       if (this.app !== app) throw new EngineError('INVALID_STATE', 'the app quit while electron.evaluate ran', { retryable: false, cause });
-      if (!(cause instanceof MainEvaluateError)) throw cause;
+      if (!(cause instanceof EvaluateError)) throw cause;
       // Its message is the test's, never read for a pattern.
       throw new TestError('EVALUATE_FAILED', `electron.evaluate: ${cause.message}`, { cause });
     }
@@ -392,13 +455,24 @@ export class AppProcess {
     const main = this.app === undefined ? undefined : await answerWithin(this.app.main, TITLE_MS);
     if (main === undefined) return undefined;
     const title = await answerWithin(
-      main.evaluate(({ BrowserWindow, webContents }, targetId) => {
-        const contents = webContents.fromDevToolsTargetId(targetId);
-        return contents === undefined ? undefined : BrowserWindow.fromWebContents(contents)?.getTitle();
-      }, page.targetId),
+      main.evaluate(osWindowTitle, page.targetId),
       TITLE_MS,
     );
     return title ?? undefined;
+  }
+
+  /**
+   * The OS window title of a page's `BrowserWindow`, as `windowTitle` reads
+   * it, but waited for as long as the caller waits: '' only when the app
+   * answered with none (a view, or an app with no main-process inspector),
+   * never because it answered late.
+   */
+  async answeredWindowTitle(page: PageTarget): Promise<string> {
+    const app = this.app;
+    if (app === undefined) throw this.notRunning();
+    const main = await app.main;
+    if (main === undefined) return '';
+    return (await main.evaluate(osWindowTitle, page.targetId)) ?? '';
   }
 
   /** Closes one window, past any `beforeunload` guard, and resolves once it is gone. */
@@ -421,13 +495,32 @@ export class AppProcess {
   }
 }
 
+/**
+ * A stderr line as a failed launch quotes it: whole up to `QUOTED_LINE_CHARS`
+ * characters, and only its length past that. Any cut, at white space too,
+ * could keep the start of a secret, which the run's redaction, matching whole
+ * values only, would let through.
+ */
+function quotedLine(line: string): string {
+  return line.length <= QUOTED_LINE_CHARS ? line : `(a line of ${line.length} characters)`;
+}
+
 const NO_INSPECTOR =
-  'the app\'s main process opened no inspector, so electron.evaluate cannot run in it and windows are known by their document titles only: a packaged app built with the EnableNodeCliInspectArguments fuse off ignores --inspect';
+  'the app\'s main process opened no inspector, so electron.evaluate and electron.waitForDownload cannot run in it and windows are known by their document titles only: a packaged app built with the EnableNodeCliInspectArguments fuse off ignores --inspect';
 
 /** Ends an app: a graceful quit within `graceMs`, then its process tree killed and waited for. */
-async function stop(app: RunningApp, graceMs: number): Promise<void> {
+async function stop(app: RunningApp, graceMs: number, exitWaitMs: number): Promise<void> {
   const { process } = app;
   if (process.ended !== undefined) return;
+  if (graceMs > 0 && (await quitGracefully(app, graceMs))) return;
+  process.killNow();
+  // Its files in the user-data directory are deleted next: wait, briefly, until it has let go of them.
+  await answerWithin(process.exited, exitWaitMs);
+}
+
+/** Asks the app to quit, and whether it exited within `graceMs`. */
+async function quitGracefully(app: RunningApp, graceMs: number): Promise<boolean> {
+  const { process } = app;
   const main = await answerWithin(app.main, ANSWER_MS);
   if (main === undefined) {
     void process.browser.root.send('Browser.close').catch(() => undefined);
@@ -442,13 +535,10 @@ async function stop(app: RunningApp, graceMs: number): Promise<void> {
     );
     void main.evaluate(({ app: electronApp }) => electronApp.quit(), undefined).catch(() => undefined);
   }
-  if ((await answerWithin(process.exited, graceMs)) !== undefined) return;
-  process.killNow();
-  // Its files in the user-data directory are deleted next: wait, briefly, until it has let go of them.
-  await answerWithin(process.exited, EXIT_WAIT_MS);
+  return (await answerWithin(process.exited, graceMs)) !== undefined;
 }
 
-/** The first of the app's open windows, in the order they opened, to have a parsed document: a window is read from then on. */
+/** The first of the app's open windows, in the order they were registered (see `Windows.open`), to have a parsed document: a window is read from then on. */
 async function loaded(pages: () => PageTarget[], deadline: Deadline, signal: AbortSignal): Promise<PageTarget> {
   let first: PageTarget | undefined;
   await pollCondition({
@@ -509,7 +599,8 @@ function launchError(
 
 /** What the app wrote to stderr, for a failure's message; empty when it wrote nothing. */
 function stderrQuote(process: ElectronProcess): string {
-  const lines = process.stderrTail(QUOTED_STDERR_LINES);
+  // A longer line is left out: a minified stack or a data: URL in one would fill the report.
+  const lines = process.stderrTail(QUOTED_STDERR_LINES).map(quotedLine);
   return lines.length === 0 ? '' : `. The app wrote to stderr:\n${lines.join('\n')}`;
 }
 
@@ -528,6 +619,12 @@ function describeExit({ code, signal }: ProcessExit): string {
 }
 
 /** The Electron and Chromium versions of the running app, for the report's environment. */
+/** Runs in the main process: the title of the `BrowserWindow` that shows a DevTools target, undefined for a view. */
+function osWindowTitle({ BrowserWindow, webContents }: ElectronMainModule, targetId: string): string | undefined {
+  const contents = webContents.fromDevToolsTargetId(targetId);
+  return contents === undefined ? undefined : BrowserWindow.fromWebContents(contents)?.getTitle();
+}
+
 async function readVersions(app: RunningApp, main: MainProcess | undefined): Promise<{ electron: string; chromium: string }> {
   if (main !== undefined) return await main.evaluate(() => ({ electron: process.versions.electron ?? '', chromium: process.versions.chrome ?? '' }), undefined);
   // Without the main process, the browser's own answer: the app can change its user agent, so this is the fallback.
@@ -539,11 +636,29 @@ async function readVersions(app: RunningApp, main: MainProcess | undefined): Pro
  * Sends downloads to the attempt's own directory, never the user's: Electron
  * saves one without asking in a hidden window. A download the app placed
  * itself, in its own `will-download` handler, stays where the app put it.
+ * A name already taken in the directory, by this launch or one before it in
+ * the attempt, gets a number (`note (1).txt`), as a browser numbers one, so
+ * no download replaces another.
  */
 async function placeDownloads(main: MainProcess, directory: string, withinMs: number): Promise<void> {
+  const saved = existsSync(directory) ? readdirSync(directory) : [];
   await answerWithin(
-    main.evaluate(({ app: electronApp, session, webContents }, downloads) => {
+    main.evaluate(({ app: electronApp, session, webContents }, { downloads, saved: earlier }) => {
       electronApp.setPath('downloads', downloads);
+      // Compared without case: two names that differ only in case are one file on macOS and Windows.
+      const taken = new Set(earlier.map((name) => name.toLowerCase()));
+      // A file the app wrote there itself since launch is taken too; an Electron before getBuiltinModule knows only the list.
+      const files = (process as { getBuiltinModule?: (id: string) => unknown }).getBuiltinModule?.('node:fs') as { existsSync(file: string): boolean } | undefined;
+      // A file's folder, its separators either way round: an app on Windows may write either.
+      const folderOf = (file: string): string => file.replace(/[\\/][^\\/]*$/, '').replaceAll('\\', '/').toLowerCase();
+      const unique = (name: string): string => {
+        const dot = name.lastIndexOf('.');
+        const [stem, extension] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+        let candidate = name;
+        for (let count = 1; taken.has(candidate.toLowerCase()) || files?.existsSync(`${downloads}/${candidate}`) === true; count += 1) candidate = `${stem} (${count})${extension}`;
+        taken.add(candidate.toLowerCase());
+        return candidate;
+      };
       // A session's path is read when it starts, which may be before this runs: each download is placed explicitly, in
       // the sessions there are (a partition the app's ready handler made, too) and in every one made later.
       const placed = new Set<Electron.Session>();
@@ -551,7 +666,10 @@ async function placeDownloads(main: MainProcess, directory: string, withinMs: nu
         if (placed.has(target)) return;
         placed.add(target);
         target.on('will-download', (_event, item) => {
-          if (item.getSavePath() === '') item.setSavePath(`${downloads}/${item.getFilename()}`);
+          const chosen = item.getSavePath();
+          if (chosen === '') item.setSavePath(`${downloads}/${unique(item.getFilename())}`);
+          // A path the app chose in the downloads folder is taken, so a later download is not given it.
+          else if (folderOf(chosen) === folderOf(`${downloads}/-`)) taken.add((chosen.split(/[\\/]/).pop() ?? '').toLowerCase());
           // What `electron.waitForDownload` reads: each download the app started, and how it ended.
           const entry = { filename: item.getFilename(), path: item.getSavePath(), state: 'progressing' };
           const log = ((globalThis as { e2eDownloads?: (typeof entry)[] }).e2eDownloads ??= []);
@@ -565,28 +683,58 @@ async function placeDownloads(main: MainProcess, directory: string, withinMs: nu
       place(session.defaultSession);
       for (const contents of webContents.getAllWebContents()) place(contents.session);
       electronApp.on('session-created', place);
-    }, directory),
+      // A session the app made before this ran, with no window on it yet, is placed when a window first uses it.
+      electronApp.on('web-contents-created', (_event, contents) => place(contents.session));
+    }, { downloads: directory, saved }),
+    withinMs,
+  );
+}
+
+/**
+ * Keeps the app's windows drawing while the app hides them, as the engine's
+ * launch switches keep covered ones. `hide()` stops a window's compositor on
+ * Windows and Linux: a screenshot of it then never returns and a recording
+ * gets no frame, whatever the DevTools protocol asks for. Electron keeps the
+ * compositor of a window whose contents have background throttling off, so
+ * it is turned off for every window, the ones opened later too. Only the
+ * main process can: an app with no inspector keeps the limit.
+ */
+async function keepWindowsDrawing(main: MainProcess, withinMs: number): Promise<void> {
+  await answerWithin(
+    main.evaluate(({ app: electronApp, webContents }) => {
+      for (const contents of webContents.getAllWebContents()) contents.setBackgroundThrottling(false);
+      electronApp.on('browser-window-created', (_event, window) => window.webContents.setBackgroundThrottling(false));
+    }, undefined),
     withinMs,
   );
 }
 
 /**
  * The app's environment: the few variables of the run's that a process needs
- * to start and draw (`INHERITED_ENV`, and the locale's `LC_*`), with the
- * engine's `env` option over them. The rest of the run's environment stays
+ * to start and draw (`INHERITED_ENV`, and the locale's `LC_*`), with each of
+ * `layers` over them in turn: the engine's `env` option, then a test's own. The rest of the run's environment stays
  * with the runner: it holds provider keys and tokens, and an app can log or
  * upload what it is given. Never `ELECTRON_RUN_AS_NODE`, which would start
  * the binary as plain Node.js, nor `NODE_OPTIONS`.
  */
-export function launchEnv(runEnv: Readonly<Record<string, string | undefined>>, extra: Readonly<Record<string, string>>): Record<string, string> {
+export function launchEnv(runEnv: Readonly<Record<string, string | undefined>>, layers: readonly Readonly<Record<string, string>>[], platform: NodeJS.Platform = process.platform): Record<string, string> {
   const env: Record<string, string> = {};
-  // Windows reads a variable's name in any case.
+  // Windows reads a variable's name in any case: a later layer's `path` replaces an earlier `PATH`, never sits beside it.
+  const set = (key: string, value: string): void => {
+    if (platform === 'win32') for (const known of Object.keys(env)) if (known !== key && known.toUpperCase() === key.toUpperCase()) delete env[known];
+    env[key] = value;
+  };
   for (const [key, value] of Object.entries(runEnv)) {
     const name = key.toUpperCase();
-    if (value !== undefined && (INHERITED_ENV.has(name) || name.startsWith('LC_'))) env[key] = value;
+    if (value !== undefined && validEnvName(key) && (INHERITED_ENV.has(name) || name.startsWith('LC_'))) set(key, value);
   }
-  for (const [key, value] of Object.entries(extra)) if (!REFUSED_ENV.has(key.toUpperCase())) env[key] = value;
+  for (const layer of layers) for (const [key, value] of Object.entries(layer)) if (validEnvName(key) && !REFUSED_ENV.has(key.toUpperCase())) set(key, value);
   return env;
+}
+
+/** Whether a string is a variable name `spawn` will not split into another variable. */
+function validEnvName(key: string): boolean {
+  return key !== '' && !key.includes('=');
 }
 
 /** The variables of the run's environment an app is started with, by their upper-case names. */
@@ -601,4 +749,22 @@ const INHERITED_ENV: ReadonlySet<string> = new Set([
 
 function levelOf(type: string): 'error' | 'warning' | 'info' {
   return type === 'error' ? 'error' : type === 'warning' ? 'warning' : 'info';
+}
+
+/**
+ * Counts the navigations of the page's frames that run in renderers of their
+ * own (a frame of another site), which the page's session never reports: each
+ * such frame is attached on a session of its own as it appears, and so are
+ * the frames of other sites inside it.
+ */
+function followOtherRenderers(page: PageTarget, parent: Session, browser: Connection): void {
+  parent.on('Target.attachedToTarget', ({ sessionId, targetInfo }) => {
+    if (targetInfo.type !== 'iframe') return;
+    const frame = browser.session(sessionId);
+    frame.on('Page.frameNavigated', () => page.navigatedInChildFrame());
+    frame.on('Page.navigatedWithinDocument', () => page.navigatedInChildFrame());
+    followOtherRenderers(page, frame, browser);
+    frame.send('Page.enable').catch(() => undefined);
+  });
+  parent.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: 'iframe' }] }).catch(() => undefined);
 }

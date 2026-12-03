@@ -162,7 +162,7 @@ final class ControlsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
   func show() {
     if let window { window.makeKeyAndOrderFront(nil); return }
-    let window = NSWindow(contentRect: NSRect(x: 660, y: 200, width: 360, height: 930),
+    let window = NSWindow(contentRect: NSRect(x: 660, y: 200, width: 360, height: 960),
                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
     window.title = "Controls"
     window.isReleasedWhenClosed = false
@@ -235,6 +235,13 @@ final class ControlsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
       item.view = NSView()
       tabs.addTabViewItem(item)
     }
+    // The first tab's page holds a radio button and a text that names the other tab: they are not options of the tabs.
+    let third = NSButton(radioButtonWithTitle: "Third", target: nil, action: nil)
+    third.frame = NSRect(x: 4, y: 2, width: 80, height: 18)
+    let echo = NSTextField(labelWithString: "Second")
+    echo.frame = NSRect(x: 100, y: 2, width: 80, height: 18)
+    tabs.tabViewItems[0].view?.addSubview(third)
+    tabs.tabViewItems[0].view?.addSubview(echo)
     tabs.setAccessibilityIdentifier("tabs")
     tabs.widthAnchor.constraint(equalToConstant: 260).isActive = true
     tabs.heightAnchor.constraint(equalToConstant: 60).isActive = true
@@ -290,7 +297,13 @@ final class ControlsWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     let draft = NSHostingView(rootView: DraftAlert { [weak self] text in self?.status.stringValue = text })
 
-    let stack = NSStackView(views: [scroll, accountScroll, note, opener, tags, handoff, tabs, options, volume, disabled, enableLater, size, agree, closeTab, draft, double, hover, hoverStatus, status])
+    // A value named by the label beside it, as a status bar's "Words: 5": a text query for the label must find the label alone.
+    let wordsLabel = NSTextField(labelWithString: "Words")
+    let wordCount = NSTextField(labelWithString: "5")
+    wordCount.setAccessibilityLabel("Words")
+    let words = NSStackView(views: [wordsLabel, wordCount])
+
+    let stack = NSStackView(views: [scroll, accountScroll, note, opener, tags, handoff, tabs, options, volume, disabled, enableLater, size, agree, closeTab, draft, double, hover, words, hoverStatus, status])
     stack.orientation = .vertical
     stack.alignment = .leading
     stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)

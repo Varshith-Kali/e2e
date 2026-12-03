@@ -11,12 +11,14 @@
  * an MCP session the presenter folds large subtrees the model already holds
  * to one line each, naming the revision that last listed them in full, so a
  * persistent sidebar is not repeated on every page transition: only MCP
- * turns folding on, since it is the one caller with a whole-tree `observe`
- * to read a folded subtree back. An MCP client that compacted its own
- * context gets the subtree back with `observe`. A fold line never names a
- * revision that only reported the subtree as a diff, or that itself folded
- * it: the presenter remembers, per subtree, the revision that last listed
- * it whole and what it read then.
+ * turns that folding on, since it is the one caller with a whole-tree
+ * `observe` to read a folded subtree back. An MCP client that compacted its
+ * own context gets the subtree back with `observe`. A fold line never names
+ * a revision that only reported the subtree as a diff, or that itself
+ * folded it: the presenter remembers, per subtree, the revision that last
+ * listed it whole and what it read then. A presenter made with `fold`
+ * shows a whole screen folded (`screen-fold.ts`) for a reader that reads
+ * what folding leaves out in code; the diffs still compare every node.
  *
  * A screen may carry its pixels too. The presenter is where a screenshot
  * joins the text: it notes the image's size and coordinate space under the
@@ -32,6 +34,7 @@ import type { ToolResultPart } from 'ai';
 import type { ExecutorObservation, ExecutorPixels } from './executor.ts';
 import { sha256Hex } from '../internal/ids.ts';
 import { interactiveNodeCount, pixelDigest } from './observation.ts';
+import { foldListing } from './screen-fold.ts';
 import type { VisionDegradation } from '../run/steps.ts';
 
 /** A diff past this many lines goes out as the full screen instead. */
@@ -166,12 +169,19 @@ export function reportsScreenChange(text: string): boolean {
  * module header says why. Every other loop lists its full screens whole.
  */
 export interface ScreenPresenterOptions {
+  /**
+   * Fold every whole screen (`screen-fold.ts`), and say under a folded one
+   * how to read what it leaves out (`more`). Only for a reader that has a
+   * way to read it, such as `run_code`.
+   */
+  readonly fold?: { readonly more: string } | undefined;
   /** Fold large unchanged subtrees in full-screen renders; off by default. */
   readonly foldUnchangedSubtrees?: boolean | undefined;
 }
 
 /** Renders one step's screens for the model and remembers what it has seen. */
 export class ScreenPresenter {
+  private readonly fold: ScreenPresenterOptions['fold'];
   private shown: ShownScreen | undefined;
   private screenshot: ShownScreenshot | undefined;
   private screenshotDigest: string | undefined;
@@ -189,6 +199,7 @@ export class ScreenPresenter {
   private readonly foldUnchangedSubtrees: boolean;
 
   constructor(options: ScreenPresenterOptions = {}) {
+    this.fold = options.fold;
     this.foldUnchangedSubtrees = options.foldUnchangedSubtrees === true;
   }
 
@@ -228,18 +239,7 @@ export class ScreenPresenter {
   /** The step's first screen, whole. */
   initial(observation: ExecutorObservation): string {
     this.hold(observation);
-    return this.renderWhole(observation);
-  }
-
-  /**
-   * A whole screen with nothing to fold against, and the record that it
-   * listed every node in full at its revision. A truncated listing records
-   * nothing: nodes past the cut were never shown.
-   */
-  private renderWhole(observation: ExecutorObservation): string {
-    const rendered = renderFull(observation, undefined, this.foldUnchangedSubtrees);
-    this.noteListed(rendered.listed, rendered.folded);
-    return rendered.text;
+    return this.full(observation);
   }
 
   /**
@@ -288,6 +288,62 @@ export class ScreenPresenter {
   }
 
   /**
+   * One whole screen, headed so the elision can find it later: every node,
+   * or folded when the presenter folds, with how many nodes it shows and how
+   * to read the rest. A screen whose folded listing and note would be no
+   * shorter (a hidden splitter on a small screen) goes out whole, unless it
+   * passes the limits the folded listing keeps to: such a screen never goes
+   * out whole. When `unchanged` names the subtrees the model already holds
+   * whole and the presenter folds them, those go out as one line each
+   * first, and the listing fold then applies to what is left. Either way
+   * the render records exactly the subtrees its text listed in full, so a
+   * later fold line never names a screen that folded the subtree itself.
+   * A truncated listing records nothing: nodes past the cut were never shown.
+   */
+  private full(observation: ExecutorObservation, unchanged?: ReadonlyMap<string, FullyShownSubtree>): string {
+    const head = `${CURRENT_SCREEN}${describeScreen(observation)}):\n`;
+    if (observation.treeUnavailable === true) {
+      this.noteListed(new Map(), new Set());
+      return `${head}${observation.text}`;
+    }
+    let base = observation.text;
+    let listed: ReadonlyMap<string, string> | undefined;
+    let foldedIds: ReadonlySet<string> | undefined;
+    if (this.foldUnchangedSubtrees) {
+      if (observation.truncated) {
+        listed = new Map();
+        foldedIds = new Set();
+      } else if (unchanged === undefined) {
+        const entries = treeEntries(observation);
+        listed = subtreeDigests(entries, spanEnds(entries));
+        foldedIds = new Set();
+      } else {
+        const folded = foldUnchangedSubtrees(observation, unchanged);
+        base = folded.text;
+        listed = folded.listed;
+        foldedIds = folded.folded;
+      }
+    }
+    const whole = `${head}${base}`;
+    if (this.fold === undefined) {
+      if (listed !== undefined) this.noteListed(listed, foldedIds);
+      return whole;
+    }
+    const folded = foldListing(base);
+    if (folded.shown === folded.total) {
+      if (listed !== undefined) this.noteListed(listed, foldedIds);
+      return whole;
+    }
+    const shown = `${CURRENT_SCREEN}${describeScreen(observation)}, ${String(folded.shown)} shown):\n${folded.text}\n${this.fold.more}`;
+    if (!folded.overLimit && shown.length >= whole.length) {
+      if (listed !== undefined) this.noteListed(listed, foldedIds);
+      return whole;
+    }
+    if (listed !== undefined) this.noteListed(listedInText(observation, folded.text, listed), foldedIds);
+    return shown;
+  }
+
+  /**
    * A later screen, as the difference from the one the model holds: nothing,
    * the changed lines, or the whole screen when most of it changed.
    */
@@ -308,7 +364,7 @@ export class ScreenPresenter {
       const notes = this.movedSinceSeen(observation);
       this.shown = next;
       this.seen = { tabs: next.tabs, path: next.path ?? this.seen?.path };
-      return `${lead}${notes}${this.renderWhole(observation)}`;
+      return `${lead}${notes}${this.full(observation)}`;
     }
     this.shown = next;
     const located = this.newLocation(next.path);
@@ -316,7 +372,7 @@ export class ScreenPresenter {
     const closed = options.keyboardNote === false || options.lead === undefined ? '' : keyboardClosedNote(previous, next);
     const tabs = tabNote(previous.tabs, next.tabs);
     // Another tab is another document: its ids say nothing about the tab the model held.
-    if (tabs?.moved === true) return `${lead}${tabs.note} ${this.renderWhole(observation)}${closed}`;
+    if (tabs?.moved === true) return `${lead}${tabs.note} ${this.full(observation)}${closed}`;
     const diff = diffScreens(previous, next);
     const changes = diff.length;
     // A new location with nothing listed changed (a save that only moved the URL) is said, not hidden.
@@ -331,9 +387,7 @@ export class ScreenPresenter {
       return `${lead}${renderUnchanged(previous.revision, observation, expectChange, pixels)}${closed}`;
     }
     if (changes >= MAX_DIFF_LINES || changes > MAX_DIFF_SHARE * next.order.length) {
-      const rendered = renderFull(observation, this.fullyShown, this.foldUnchangedSubtrees);
-      this.noteListed(rendered.listed, rendered.folded);
-      return `${lead}${CHANGED_SUBSTANTIALLY}${previous.revision}. ${rendered.text}${closed}`;
+      return `${lead}${CHANGED_SUBSTANTIALLY}${previous.revision}. ${this.full(observation, this.fullyShown)}${closed}`;
     }
     const assurance = observation.truncated
       ? TRUNCATED_ASSURANCE
@@ -435,51 +489,42 @@ function describeCounts(diff: readonly string[]): string {
   return counts === '' ? NOTHING_LISTED_CHANGED : counts;
 }
 
-/** A rendered full screen, with the subtrees it listed in full and what each read, and the subtrees it folded. */
-interface RenderedFullScreen {
-  readonly text: string;
-  /** Node ids whose subtree the rendering listed in full, each with the digest of its node lines. */
-  readonly listed: ReadonlyMap<string, string>;
-  /** Node ids whose subtree the rendering folded, keeping the record of the revision that last listed it in full. */
-  readonly folded: ReadonlySet<string>;
-}
-
-/** One full screen, headed so the elision can find it later. A screen that
- * follows one the model holds folds its large unchanged subtrees when the
- * presenter folds: the root line stays, with the count of the nodes inside
- * and the revision that last listed them in full, and the nodes inside are
- * left out. A presenter that does not fold lists everything in full and
- * records nothing, so its full screens cost no digest pass. The first screen
- * of a step has nothing to fold against, and a truncated listing never folds,
- * since the nodes past the cut are unknown. */
-function renderFull(
+/**
+ * The subtrees of `listed` whose every node still appears in `text`, the
+ * listing a folded render actually sent: a subtree the listing fold hid
+ * part of was not listed in full by that render, so it drops off the
+ * record and a later unchanged-subtree fold can never name it.
+ */
+function listedInText(
   observation: ExecutorObservation,
-  fullyShown?: ReadonlyMap<string, FullyShownSubtree>,
-  fold = false,
-): RenderedFullScreen {
-  if (observation.treeUnavailable === true) {
-    return {
-      text: `${CURRENT_SCREEN}${describeScreen(observation)}):\n${observation.text}`,
-      listed: new Map(),
-      folded: new Set(),
-    };
+  text: string,
+  listed: ReadonlyMap<string, string>,
+): ReadonlyMap<string, string> {
+  const present = new Set<string>();
+  for (const line of text.split('\n')) {
+    const id = lineId(line);
+    if (id !== undefined) present.add(id);
   }
-  const head = `${CURRENT_SCREEN}${describeScreen(observation)}):\n`;
-  if (!fold || observation.truncated) {
-    return { text: `${head}${observation.text}`, listed: new Map(), folded: new Set() };
+  const entries = treeEntries(observation);
+  const ends = spanEnds(entries);
+  const kept = new Map<string, string>();
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    if (entry.id === undefined) continue;
+    const digest = listed.get(entry.id);
+    if (digest === undefined) continue;
+    let whole = true;
+    for (let inner = index; inner < ends[index]!; inner += 1) {
+      const innerId = entries[inner]!.id;
+      if (innerId !== undefined && !present.has(innerId)) {
+        whole = false;
+        break;
+      }
+    }
+    if (whole) kept.set(entry.id, digest);
   }
-  if (fullyShown === undefined) {
-    const entries = treeEntries(observation);
-    return {
-      text: `${head}${observation.text}`,
-      listed: subtreeDigests(entries, spanEnds(entries)),
-      folded: new Set(),
-    };
-  }
-  const folded = foldUnchangedSubtrees(observation, fullyShown);
-  return { text: `${head}${folded.text}`, listed: folded.listed, folded: folded.folded };
+  return kept;
 }
-
 /** A screen by its revision, where it is, and how much it lists. */
 function describeScreen(observation: ExecutorObservation): string {
   const listed = observation.treeUnavailable === true ? NO_TREE : `${String(indexScreen(observation).nodes)} nodes`;
