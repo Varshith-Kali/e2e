@@ -137,7 +137,7 @@ const { engine } = createFakeEngine({
 });
 
 export default {
-  targets: [{ name: 'fake', platform: 'fake', engine, app: FAKE_APP }],
+  targets: [{ name: 'fake', engine, app: FAKE_APP }],
   workers: 1,
 };
 `;
